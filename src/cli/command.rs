@@ -20,6 +20,9 @@ pub async fn backup_database(
     password: &str,
     notify: Option<WebHookNotify>,
 ) -> Result<()> {
+    // 0. 检查并按需自动安装 7z (p7zip-full)
+    compression::ensure_7z_installed().await?;
+
     // 1. 备份数据库
     let backup_file = db.backup(database_name, back_dir).await?;
     info!("Database backup created: {:?}", backup_file);
