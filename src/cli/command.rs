@@ -103,7 +103,12 @@ pub async fn upload_to_cos(
     Ok(())
 }
 
-pub async fn delete_from_cos(key: Option<String>, all: bool, storage: &dyn Storage,prefix:&str) -> Result<()> {
+pub async fn delete_from_cos(
+    key: Option<String>,
+    all: bool,
+    storage: &dyn Storage,
+    prefix: &str,
+) -> Result<()> {
     if let Some(key_str) = key {
         storage
             .delete(&key_str)

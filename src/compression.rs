@@ -397,10 +397,7 @@ pub async fn ensure_7z_installed() -> Result<()> {
                     .await
                     .map_err(|e| {
                         let manual = format_manual_install_message(&os);
-                        error!(
-                            "Failed to execute `{}`: {}\n{}",
-                            cmd_display, e, manual
-                        );
+                        error!("Failed to execute `{}`: {}\n{}", cmd_display, e, manual);
                         Error::Compression(format!(
                             "自动安装 p7zip-full 失败 ({}): {}\n{}",
                             cmd_display, e, manual
@@ -621,7 +618,9 @@ PRETTY_NAME="MyCustomOS 1.0"
         match normal_plan {
             InstallAction::ManualInstall { message } => {
                 assert!(message.contains("Debian/Ubuntu"));
-                assert!(message.contains("sudo apt-get update && sudo apt-get install -y p7zip-full"));
+                assert!(
+                    message.contains("sudo apt-get update && sudo apt-get install -y p7zip-full")
+                );
             }
             other => panic!("expected ManualInstall, got {:?}", other),
         }
@@ -730,7 +729,10 @@ PRETTY_NAME="MyCustomOS 1.0"
         }
 
         // Other OS fallback
-        match plan_7z_install(&OsType::Other("freebsd".to_string()), PrivilegeLevel::NormalUser) {
+        match plan_7z_install(
+            &OsType::Other("freebsd".to_string()),
+            PrivilegeLevel::NormalUser,
+        ) {
             InstallAction::ManualInstall { message } => {
                 assert!(message.contains("freebsd"));
                 assert!(message.contains("p7zip"));
