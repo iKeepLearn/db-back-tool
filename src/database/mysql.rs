@@ -1,12 +1,10 @@
-use super::Database;
+use super::{Database, dump_to_file};
 use crate::config::MySqlConfig;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use chrono::Utc;
 use serde::Deserialize;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use tokio::fs::File;
-use tokio::io::AsyncWriteExt;
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct MySql(MySqlConfig);
@@ -29,6 +27,9 @@ impl Database for MySql {
         );
         let backup_path = backup_dir.join(&backup_filename);
 
+        // 确保备份目录存在
+        tokio::fs::create_dir_all(&backup_dir).await?;
+
         // 使用mysqldump进行备份
         let mut cmd = tokio::process::Command::new("mysqldump");
 
@@ -38,25 +39,15 @@ impl Database for MySql {
             .arg(self.port.to_string())
             .arg("-u")
             .arg(&self.username)
+            // InnoDB 用一致性快照导出，不锁写
+            .arg("--single-transaction")
+            // 默认不导出存储过程、函数和事件
+            .arg("--routines")
+            .arg("--events")
             .arg(database_name)
             .env("MYSQL_PWD", &self.password);
 
-        let output = cmd.output().await?;
-
-        if !output.status.success() {
-            return Err(Error::DatabaseBackup(format!(
-                "mysqldump failed for database {}: {}",
-                database_name,
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-
-        // 确保备份目录存在
-        tokio::fs::create_dir_all(&backup_dir).await?;
-
-        let mut file = File::create(&backup_path).await?;
-        file.write_all(&output.stdout).await?;
-        file.flush().await?;
+        dump_to_file(cmd, &backup_path, &format!("mysqldump {database_name}")).await?;
 
         Ok(backup_path)
     }

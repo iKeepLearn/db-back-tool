@@ -10,9 +10,18 @@ use crate::storage::s3_compatible::S3Oss;
 use crate::storage::tencent_cos::TencentCos;
 use config::{Config, File};
 use serde::Deserialize;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::fs::create_dir_all;
+
+/// 创建备份目录。Unix 下新建的目录权限为 0700，已存在的目录不改动。
+async fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = tokio::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(path).await
+}
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct AllConfig {
@@ -120,9 +129,9 @@ impl Default for AppConfig {
 impl AppConfig {
     pub async fn confirm_backup_dir(&self) {
         let home_dir: PathBuf = AppConfig::default().backup_dir;
-        let result = create_dir_all(&self.backup_dir).await;
+        let result = create_private_dir(&self.backup_dir).await;
         if result.is_err() {
-            create_dir_all(home_dir).await.unwrap();
+            create_private_dir(&home_dir).await.unwrap();
         }
     }
 
@@ -200,6 +209,32 @@ mod tests {
     use std::fs::File as StdFile;
     use std::io::Write;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_new_backup_dir_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("backups");
+
+        create_private_dir(&path).await.unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    /// 换 YAML 库后，加密配置仍要能原样读回。
+    #[test]
+    fn test_encrypted_config_roundtrip() {
+        let dir = tempdir().unwrap();
+        let encrypted = dir.path().join("encrypted.yaml");
+        let source = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/config.yaml"));
+
+        crate::cli::command::encrypt_yaml_file(&source, &encrypted, "pw").unwrap();
+        let config = decrypt_yaml_file(&encrypted, "pw").unwrap();
+
+        assert_eq!(config.app.cos_path, "db/");
+    }
 
     #[test]
     fn test_get_all_config() {

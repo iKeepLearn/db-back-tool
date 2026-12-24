@@ -3,6 +3,8 @@ use crate::error::{Error, Result};
 // use sevenz_rust2::{compress_to_path_encrypted, Password};
 use std::env;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::{error, info, warn};
 
@@ -230,7 +232,6 @@ pub fn detect_os() -> OsType {
 #[cfg(unix)]
 async fn detect_privilege() -> PrivilegeLevel {
     use std::io::IsTerminal;
-    use std::process::Stdio;
 
     if let Ok(output) = Command::new("id").arg("-u").output().await
         && output.status.success()
@@ -439,30 +440,77 @@ pub async fn ensure_7z_installed() -> Result<()> {
     }
 }
 
+/// 执行一条 7z 命令，`stdin_data` 从标准输入喂给它（用于传密码）。
+///
+/// 密码不放进命令行参数，避免同机其他用户通过 `ps` 看到。
+async fn run_7z(mut cmd: Command, stdin_data: &str) -> Result<bool> {
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // 7z 可能不读完输入就退出（broken pipe），成败以退出码为准
+        let _ = stdin.write_all(stdin_data.as_bytes()).await;
+    } // drop stdin，让 7z 读到 EOF，不会一直等输入
+    Ok(child.wait().await?.success())
+}
+
+/// 确认归档确实已加密，并且能用配置里的密码解开。
+async fn verify_encrypted(archive: &Path, password_line: &str) -> Result<()> {
+    // 用空密码列目录必须失败；成功说明归档是明文
+    let mut list = Command::new("7z");
+    list.arg("l").arg("-p").arg(archive).stderr(Stdio::null());
+    if run_7z(list, "").await? {
+        return Err(Error::Compression("归档未加密".to_string()));
+    }
+
+    // 用配置的密码做完整性测试
+    let mut test = Command::new("7z");
+    test.arg("t").arg(archive);
+    if !run_7z(test, password_line).await? {
+        return Err(Error::Compression("归档无法用配置的密码解开".to_string()));
+    }
+    Ok(())
+}
+
 pub async fn compress_and_encrypt(input_file: &Path, password: &str) -> Result<PathBuf> {
+    // 空密码等于不加密；换行会把密码截断。两者都直接拒绝
+    if password.is_empty() || password.contains(['\n', '\r']) {
+        return Err(Error::InvalidConfig(
+            "compress_password 不能为空，也不能包含换行".to_string(),
+        ));
+    }
     ensure_7z_installed().await?;
 
     let output_path = input_file.with_extension("7z");
-    // let password = Password::from(password);
-    // compress_to_path_encrypted(input_file, &output_path, password)?;
+    // 先写临时文件，验证通过才改名：`upload` 只匹配 *.7z，不会传走半成品
+    let partial_path = input_file.with_extension("7z.partial");
+    // `7z a` 遇到已有文件会追加，先清掉上次残留
+    let _ = tokio::fs::remove_file(&partial_path).await;
+
+    // 添加归档时 7z 可能要求确认一次密码，所以给两行
+    let password_twice = format!("{password}\n{password}\n");
 
     let mut cmd = Command::new("7z");
-
     cmd.arg("a")
         .arg("-t7z")
         .arg("-m0=lzma2")
         .arg("-mhe=on") // 启用头部加密
-        .arg(&output_path)
-        .arg(input_file)
-        .env("7Z_PASSWORD", password);
+        .arg("-p") // 不带值：从 stdin 读密码
+        .arg(&partial_path)
+        .arg(input_file);
 
-    let status = cmd.status().await?;
-
-    if !status.success() {
-        return Err(Error::Compression("7z compression failed".to_string()));
+    let result = async {
+        if !run_7z(cmd, &password_twice).await? {
+            return Err(Error::Compression("7z compression failed".to_string()));
+        }
+        verify_encrypted(&partial_path, &password_twice).await?;
+        tokio::fs::rename(&partial_path, &output_path).await?;
+        Ok(())
     }
+    .await;
 
-    Ok(output_path)
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&partial_path).await;
+    }
+    result.map(|()| output_path)
 }
 
 #[cfg(test)]
@@ -749,5 +797,37 @@ PRETTY_NAME="MyCustomOS 1.0"
             step.with_sudo().display_command(),
             "sudo apt-get install -y p7zip-full"
         );
+    }
+
+    /// 回归测试：曾经用 `7Z_PASSWORD` 环境变量传密码，归档实际是明文。
+    /// 这里用独立的 7z 命令检查，不复用被测代码里的验证逻辑。
+    #[tokio::test]
+    async fn test_archive_is_really_encrypted() {
+        let dir = tempfile::tempdir().unwrap();
+        let sql = dir.path().join("db_20260101_000000.sql");
+        std::fs::write(&sql, "SECRET").unwrap();
+        let password = " p@ss 中文 $\"x ";
+
+        let archive = compress_and_encrypt(&sql, password).await.unwrap();
+
+        let extract = |pw: String| {
+            std::process::Command::new("7z")
+                .args(["x", "-so", &pw])
+                .arg(&archive)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+        };
+        assert!(
+            !extract("-p".to_string()).status.success(),
+            "空密码不应能解开"
+        );
+        assert_eq!(extract(format!("-p{password}")).stdout, b"SECRET");
+    }
+
+    #[tokio::test]
+    async fn test_empty_password_rejected() {
+        let result = compress_and_encrypt(Path::new("/nonexistent.sql"), "").await;
+        assert!(matches!(result, Err(Error::InvalidConfig(_))));
     }
 }

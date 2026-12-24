@@ -13,7 +13,7 @@ pub enum Error {
     Json(#[from] serde_json::Error),
 
     #[error("YAML serialization error: {0}")]
-    Yaml(#[from] serde_yml::Error),
+    Yaml(#[from] serde_norway::Error),
 
     #[error("Encryption error: {0}")]
     Encryption(String),

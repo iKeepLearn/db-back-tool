@@ -4,8 +4,7 @@ use crate::crypt::aes::{
 };
 use crate::database::Database;
 use crate::error::{Error, Result};
-use crate::notify::Notify;
-use crate::notify::webhook::{WebHookNotify, WebHookSendData};
+use crate::notify::webhook::WebHookNotify;
 use crate::storage::Storage;
 use crate::{compression, utils};
 use std::fs;
@@ -28,21 +27,18 @@ pub async fn backup_database(
     info!("Database backup created: {:?}", backup_file);
 
     // 2. 压缩并加密
-    let compressed_file = compression::compress_and_encrypt(&backup_file, password).await?;
-    info!("Backup compressed: {:?}", compressed_file);
+    let compressed = compression::compress_and_encrypt(&backup_file, password).await;
 
-    // 3. 删除原始SQL文件
+    // 3. 无论压缩成败都删除明文 SQL
     if let Err(e) = tokio::fs::remove_file(&backup_file).await {
         error!("Failed to remove temporary SQL file: {}", e);
     }
+    info!("Backup compressed: {:?}", compressed?);
 
     if let Some(notify) = notify {
-        let message = format!("数据库 {} 备份成功", database_name);
-        let data = WebHookSendData::new("备份进度", message);
         notify
-            .send(data)
-            .await
-            .map_err(|e| Error::Notification(e.to_string()))?;
+            .send_or_log(format!("数据库 {} 备份成功", database_name))
+            .await;
     }
 
     info!(
@@ -68,30 +64,19 @@ pub async fn upload_to_cos(
         storage
             .upload(&path, &config.cos_path)
             .await
-            .map_err(|_| Error::StorageUpload {
+            .map_err(|e| Error::StorageUpload {
                 path,
-                message: "upload failed".to_string(),
+                message: e.to_string(),
             })?;
         if let Some(notify) = notify {
-            let message = format!("{} 上传成功", file_path);
-            let data = WebHookSendData::new("备份进度", message);
-            notify
-                .send(data)
-                .await
-                .map_err(|e| Error::Notification(e.to_string()))?;
+            notify.send_or_log(format!("{} 上传成功", file_path)).await;
         }
         info!("File uploaded successfully: {}", file_path);
     } else if all {
         // 上传所有备份文件
-        utils::upload_all_backups(&config.get_backup_dir(), storage, &config.cos_path)
-            .await
-            .map_err(|_| Error::Storage("upload failed".to_string()))?;
+        utils::upload_all_backups(&config.get_backup_dir(), storage, &config.cos_path).await?;
         if let Some(notify) = notify {
-            let data = WebHookSendData::new("备份进度", "所有备份文件上传成功");
-            notify
-                .send(data)
-                .await
-                .map_err(|e| Error::Notification(e.to_string()))?;
+            notify.send_or_log("所有备份文件上传成功").await;
         }
         info!("All backups uploaded successfully");
     } else {
@@ -103,13 +88,19 @@ pub async fn upload_to_cos(
     Ok(())
 }
 
+/// `delete` 命令。
+///
+/// `local_dir` 是上传前的本地备份目录；provider 为 local 时传 None，
+/// 因为那时 storage 本身就是备份目录。
 pub async fn delete_from_cos(
     key: Option<String>,
     all: bool,
     storage: &dyn Storage,
     prefix: &str,
+    local_dir: Option<&Path>,
 ) -> Result<()> {
     if let Some(key_str) = key {
+        // 只删指定的这一个，不做任何其他清理
         storage
             .delete(&key_str)
             .await
@@ -119,27 +110,29 @@ pub async fn delete_from_cos(
             })?;
         info!("File deleted successfully: {}", key_str);
     } else if all {
+        // 先列远端：列表失败时本地和远端都不删
         let files = storage
             .list(prefix)
             .await
             .map_err(|e| Error::StorageList(e.to_string()))?;
 
-        let yesterday_files: Vec<_> = files
-            .clone()
-            .into_iter()
-            .filter(|item| utils::is_yesterday_before(item.last_modified) && item.size > 0)
-            .collect();
-        for entry in yesterday_files {
+        if let Some(dir) = local_dir {
+            utils::cleanup_old_backups(dir, &files).await?;
+        }
+
+        // 空文件是坏备份，不计入保留份数
+        let names = files.iter().filter(|f| f.size > 0).map(|f| f.key.as_str());
+        for key in utils::expired_backups(names) {
             storage
-                .delete(&entry.key)
+                .delete(key)
                 .await
-                .map_err(|_| Error::StorageDelete {
-                    key: entry.key,
-                    message: "delete failed".to_string(),
+                .map_err(|e| Error::StorageDelete {
+                    key: key.to_string(),
+                    message: e.to_string(),
                 })?;
         }
 
-        info!("yesterday before backups delete successfully");
+        info!("Expired backups deleted successfully");
     } else {
         return Err(Error::CommandExecution(
             "Please specify either --key or --all flag".to_string(),
@@ -154,7 +147,7 @@ pub fn encrypt_yaml_file(source: &PathBuf, destination: &PathBuf, password: &str
     let toml_content = fs::read_to_string(source).map_err(Error::Io)?;
 
     // Parse yaml to validate it's valid
-    let _config: AllConfig = serde_yml::from_str(&toml_content).map_err(Error::Yaml)?;
+    let _config: AllConfig = serde_norway::from_str(&toml_content).map_err(Error::Yaml)?;
 
     // Generate a salt and derive a key from the password
     let salt = generate_salt();
@@ -201,7 +194,32 @@ pub fn decrypt_yaml_file(encrypted_file: &PathBuf, password: &str) -> Result<All
     let decrypted_str = String::from_utf8(decrypted_data)
         .map_err(|_| Error::Decryption("Decrypted data is not valid UTF-8".to_string()))?;
 
-    let config: AllConfig = serde_yml::from_str(&decrypted_str).map_err(Error::Yaml)?;
+    let config: AllConfig = serde_norway::from_str(&decrypted_str).map_err(Error::Yaml)?;
 
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::local_storage::LocalStorage;
+
+    /// 回归测试：`delete --key` 曾经会顺带删光本地所有 *.7z。
+    #[tokio::test]
+    async fn test_delete_key_removes_only_that_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("app_20200101_000000.7z");
+        let other = dir.path().join("app_20200102_000000.7z");
+        fs::write(&target, "a").unwrap();
+        fs::write(&other, "b").unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap()).await;
+
+        let key = Some("app_20200101_000000.7z".to_string());
+        delete_from_cos(key, false, &storage, "db/", None)
+            .await
+            .unwrap();
+
+        assert!(!target.exists());
+        assert!(other.exists());
+    }
 }

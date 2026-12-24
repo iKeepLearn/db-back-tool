@@ -12,8 +12,13 @@ pub struct Cli {
     pub config: Option<String>,
 
     /// Specific password for decryption config file
-    #[arg(short, long)]
+    /// 命令行参数在 `ps` 里可见，定时任务请用 --password-file 或环境变量
+    #[arg(short, long, env = "BACKUPDBTOOL_PASSWORD", hide_env_values = true)]
     pub password: Option<String>,
+
+    /// 从文件读取配置解密密码（建议 chmod 600）
+    #[arg(long, conflicts_with = "password")]
+    pub password_file: Option<std::path::PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -52,9 +57,9 @@ pub enum Commands {
         #[arg(short, long)]
         destination: String,
 
-        /// Specific password for encryption
+        /// 加密密码；不传则使用 --password-file 或环境变量
         #[arg(short, long)]
-        password: String,
+        password: Option<String>,
     },
 
     /// List available backups
@@ -62,4 +67,34 @@ pub enum Commands {
 
     /// Show tool version
     Version,
+}
+
+/// 合并两种密码来源。只去掉文件末尾的换行，空格是密码的一部分。
+pub fn resolve_password(
+    password: Option<String>,
+    password_file: Option<&std::path::Path>,
+) -> std::io::Result<Option<String>> {
+    match password_file {
+        Some(path) => {
+            let content = std::fs::read_to_string(path)?;
+            Ok(Some(content.trim_end_matches(['\r', '\n']).to_string()))
+        }
+        None => Ok(password),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_password_file_keeps_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pw");
+        std::fs::write(&path, " a b \n").unwrap();
+
+        let password = resolve_password(None, Some(&path)).unwrap();
+
+        assert_eq!(password.as_deref(), Some(" a b "));
+    }
 }

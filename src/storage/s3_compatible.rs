@@ -1,7 +1,7 @@
 use super::CosItem;
 use crate::config::S3OssConfig;
 use crate::error::{Error, Result};
-use crate::storage::Storage;
+use crate::storage::{Storage, object_key};
 use chrono::{DateTime, Utc};
 use s3::{Bucket, Region, creds::Credentials};
 use serde::{Deserialize, Serialize};
@@ -44,11 +44,7 @@ impl Storage for S3Oss {
             })?
             .to_string_lossy();
 
-        let s3_key = if cos_path.ends_with('/') {
-            format!("{}{}", cos_path, file_name)
-        } else {
-            format!("{}/{}", cos_path, file_name)
-        };
+        let s3_key = object_key(cos_path, &file_name);
 
         // 读取文件内容
         let content = tokio::fs::read(file_path)

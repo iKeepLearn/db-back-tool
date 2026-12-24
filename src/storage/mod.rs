@@ -12,6 +12,16 @@ pub mod local_storage;
 pub mod s3_compatible;
 pub mod tencent_cos;
 
+/// 拼接对象 key：不管 `cos_path` 末尾有没有 `/`，结果都一致。
+pub fn object_key(cos_path: &str, file_name: &str) -> String {
+    let prefix = cos_path.trim_end_matches('/');
+    if prefix.is_empty() {
+        file_name.to_string()
+    } else {
+        format!("{prefix}/{file_name}")
+    }
+}
+
 #[async_trait::async_trait]
 pub trait Storage: Send + Sync {
     async fn upload(&self, file_path: &Path, cos_path: &str) -> Result<()>;
@@ -59,5 +69,18 @@ impl Tabled for CosItem {
             last_modified.into(),
             human_size.into(),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::object_key;
+
+    #[test]
+    fn test_object_key() {
+        assert_eq!(object_key("db", "a.7z"), "db/a.7z");
+        assert_eq!(object_key("db/", "a.7z"), "db/a.7z");
+        assert_eq!(object_key("", "a.7z"), "a.7z");
+        assert_eq!(object_key("db", ""), "db/");
     }
 }

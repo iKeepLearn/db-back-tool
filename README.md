@@ -78,7 +78,7 @@ sudo apt install p7zip-full
   ./backupdbtool --config encrypted.yaml -p password upload --file /path/to/filename.ext
   ```
 
-- **删除所有两天前的备份以减少云存储成本**
+- **删除两天前的备份以减少云存储成本（每个数据库至少保留最近 3 份；本地文件只在远端确认存在后删除）**
 
   ```bash
   ./backupdbtool --config config.yaml delete --all
@@ -118,6 +118,17 @@ sudo apt install p7zip-full
   ```
 
   ![list](images/list.png)
+
+## 解密密码的传递方式
+
+下面示例里的 `-p password` 会出现在 `ps` 和 crontab 里。定时任务建议改用密码文件：
+
+```bash
+chmod 600 /path/to/password.txt
+./backupdbtool --config encrypted.yaml --password-file /path/to/password.txt backup <database_name>
+```
+
+也可以设置环境变量 `BACKUPDBTOOL_PASSWORD`。
 
 ## 定时任务（Cron）推荐配置
 

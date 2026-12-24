@@ -4,6 +4,7 @@ use reqwest::{
     header::{AUTHORIZATION, HeaderMap, HeaderValue},
 };
 use serde::Serialize;
+use std::time::Duration;
 use tracing::{error, info};
 
 pub struct WebHookNotify {
@@ -11,6 +12,9 @@ pub struct WebHookNotify {
     pub url: String,
     pub token: Option<String>,
 }
+
+/// webhook 无响应时不能让备份任务一直挂着。
+const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Serialize)]
 pub struct WebHookSendData {
@@ -39,15 +43,26 @@ impl WebHookNotify {
                     );
                     headers
                 })
+                .timeout(TIMEOUT)
                 .build()
                 .unwrap()
         } else {
-            Client::new()
+            Client::builder().timeout(TIMEOUT).build().unwrap()
         };
         WebHookNotify {
             client,
             url: url.into(),
             token,
+        }
+    }
+}
+
+impl WebHookNotify {
+    /// 发通知但不影响命令结果：发送失败只记日志。
+    pub async fn send_or_log(&self, message: impl Into<String>) {
+        let data = WebHookSendData::new("备份进度", message);
+        if let Err(e) = self.send(data).await {
+            error!("Failed to send notification: {}", e);
         }
     }
 }
