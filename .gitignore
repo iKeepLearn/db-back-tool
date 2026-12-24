@@ -1,3 +1,4 @@
 /target
+backup_dir/
 config.dev.yaml
 encrypted.yaml

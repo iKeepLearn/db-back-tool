@@ -55,12 +55,19 @@ pub async fn upload_to_cos(
     storage: Arc<dyn Storage>,
     notify: Option<WebHookNotify>,
 ) -> Result<()> {
+    info!(
+        "Upload target: provider={:?}, prefix={:?}",
+        config.cos_provider, config.cos_path
+    );
+
     if let Some(file_path) = file {
         // Upload a single file
         let path = PathBuf::from(&file_path);
         if !path.exists() {
             return Err(Error::FileNotFound(path));
         }
+        let size = tokio::fs::metadata(&path).await?.len();
+        info!("Uploading single file: {} ({} bytes)", path.display(), size);
         storage
             .upload(&path, &config.cos_path)
             .await
@@ -76,6 +83,10 @@ pub async fn upload_to_cos(
         info!("File uploaded successfully: {}", file_path);
     } else if all {
         // Upload all backup files
+        info!(
+            "Uploading all backup files from {}",
+            config.get_backup_dir().display()
+        );
         utils::upload_all_backups(&config.get_backup_dir(), storage, &config.cos_path).await?;
         if let Some(notify) = notify {
             notify

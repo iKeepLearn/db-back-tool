@@ -1,6 +1,6 @@
 [package]
 name = "backupdbtool"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2024"
 
 [lib]
@@ -28,6 +28,7 @@ reqwest = { version = "0.13.5", features = ["json"] }
 shellexpand = "3.1.2"
 humansize = "2.1.3"
 object_store = { version = "0.14", features = ["aws"] }
+libc = "0.2"
 futures = "0.3.34"
 aes-gcm = "0.11.1"
 rand = "0.10.5"

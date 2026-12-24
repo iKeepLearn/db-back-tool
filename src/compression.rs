@@ -474,11 +474,34 @@ pub fn validate_password(password: &str) -> Result<()> {
     Ok(())
 }
 
+/// Detach the child from the controlling terminal so 7z's getpass() reads stdin.
+#[cfg(unix)]
+fn detach_from_terminal(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: `setsid` is async-signal-safe and runs in the child before exec.
+    // Detaching the controlling terminal makes 7z's getpass() fall back to
+    // standard input instead of prompting on /dev/tty.
+    unsafe {
+        cmd.as_std_mut().pre_exec(|| {
+            if libc::setsid() < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn detach_from_terminal(_cmd: &mut Command) {}
+
 /// Run a 7z command, feeding `stdin_data` to standard input (used for passwords).
 ///
 /// Passwords are not placed on the command line, so other users on the same
 /// machine cannot see them through `ps`.
 async fn run_7z(mut cmd: Command, stdin_data: &str) -> Result<bool> {
+    detach_from_terminal(&mut cmd);
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
         // 7z may exit before reading all input (broken pipe); the exit status decides success

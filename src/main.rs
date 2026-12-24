@@ -132,7 +132,7 @@ async fn main() -> Result<()> {
             .await
         }
         Commands::Upload { file, all } => {
-            info!("Starting upload to COS");
+            info!("Starting upload to storage");
             upload_to_cos(file, all, app_config, storage, notify.clone()).await
         }
         Commands::Delete { key, all } => {

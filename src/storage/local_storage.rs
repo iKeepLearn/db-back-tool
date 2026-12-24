@@ -6,9 +6,10 @@ use chrono::{DateTime, Utc};
 use glob::glob;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
-use tracing::info;
+use tracing::{error, info};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct LocalStorageItem {
@@ -56,8 +57,20 @@ impl Storage for LocalStorage {
             .file_name()
             .ok_or_else(|| Error::FileNotFound(file_path.to_path_buf()))?;
         let target = self.base_path.join(name);
+        let size = fs::metadata(file_path).await?.len();
+        let started = Instant::now();
+        info!(
+            "Local storage upload started: source={}, target={}, size={} bytes",
+            file_path.display(),
+            target.display(),
+            size
+        );
         if fs::canonicalize(file_path).await? == fs::canonicalize(&target).await.unwrap_or_default()
         {
+            info!(
+                "Local storage already contains target: {}",
+                target.display()
+            );
             return Ok(());
         }
         let partial = target.with_extension("7z.partial");
@@ -67,10 +80,26 @@ impl Storage for LocalStorage {
             Ok(())
         }
         .await;
-        if result.is_err() {
-            let _ = fs::remove_file(&partial).await;
+        match result {
+            Ok(()) => {
+                info!(
+                    "Local storage upload completed: target={}, size={} bytes, {:.2}s",
+                    target.display(),
+                    size,
+                    started.elapsed().as_secs_f64()
+                );
+                Ok(())
+            }
+            Err(e) => {
+                error!(
+                    "Local storage upload failed: target={}, error={}",
+                    target.display(),
+                    e
+                );
+                let _ = fs::remove_file(&partial).await;
+                Err(e)
+            }
         }
-        result
     }
 
     async fn download(&self, key: &str, dest: &Path) -> Result<()> {

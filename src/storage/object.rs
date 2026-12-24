@@ -10,9 +10,9 @@ use object_store::path::Path as ObjectPath;
 use object_store::{ClientOptions, ObjectStore, ObjectStoreExt};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tracing::info;
+use tracing::{error, info};
 
 /// Timeout for a single request. Large files use multipart upload, so this is per part.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
@@ -127,22 +127,40 @@ impl Storage for ObjectStorage {
             message,
         };
 
-        let mut source = tokio::fs::File::open(file_path).await?;
+        let file_size = tokio::fs::metadata(file_path).await?.len();
+        let started = Instant::now();
+        info!(
+            "Object storage upload started: key={}, source={}, size={} bytes",
+            key,
+            file_path.display(),
+            file_size
+        );
+
+        let mut source = tokio::fs::File::open(file_path).await.map_err(|e| {
+            error!("Failed to open {} for upload: {}", file_path.display(), e);
+            e
+        })?;
         // Small files use a single PUT; exceeding the buffer switches to multipart upload
         let mut target = BufWriter::new(self.store.clone(), key.clone())
             .with_max_concurrency(UPLOAD_CONCURRENCY);
         if let Err(e) = tokio::io::copy(&mut source, &mut target).await {
+            error!("Object storage upload failed: key={}, error={}", key, e);
             // Best-effort cleanup of leftover parts; return the original error first
             let _ = target.abort().await;
             return Err(upload_error(e.to_string()));
         }
         // The object is committed only after a successful shutdown
-        target
-            .shutdown()
-            .await
-            .map_err(|e| upload_error(e.to_string()))?;
+        target.shutdown().await.map_err(|e| {
+            error!("Object storage upload failed: key={}, error={}", key, e);
+            upload_error(e.to_string())
+        })?;
 
-        info!("Successfully uploaded: {}", key);
+        info!(
+            "Object storage upload completed: key={}, size={} bytes, {:.2}s",
+            key,
+            file_size,
+            started.elapsed().as_secs_f64()
+        );
         Ok(())
     }
 

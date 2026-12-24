@@ -6,6 +6,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Instant,
 };
 use tabled::Table;
 use tracing::{error, info, warn};
@@ -72,14 +73,61 @@ pub async fn upload_all_backups(
     storage: Arc<dyn Storage>,
     cos_path: &str,
 ) -> Result<()> {
+    let files = local_backups(backup_dir)?;
+    let total = files.len();
+    let mut total_bytes = 0u64;
+    let mut entries = Vec::with_capacity(total);
+    for file in files {
+        let size = tokio::fs::metadata(&file).await?.len();
+        total_bytes += size;
+        entries.push((file, size));
+    }
+    info!(
+        "Found {} backup file(s), {} bytes total, in {}",
+        total,
+        total_bytes,
+        backup_dir.display()
+    );
+    if entries.is_empty() {
+        return Ok(());
+    }
+
+    let started = Instant::now();
+    let mut uploaded = 0usize;
     let mut failed = Vec::new();
     // Sequential: only one backup file is in memory at a time
-    for file in local_backups(backup_dir)? {
-        if let Err(e) = storage.upload(&file, cos_path).await {
-            error!("Upload failed {}: {}", file.display(), e);
-            failed.push(format!("{} ({})", file.display(), e));
+    for (index, (file, size)) in entries.into_iter().enumerate() {
+        info!(
+            "Uploading {}/{}: {} ({} bytes)",
+            index + 1,
+            total,
+            file.display(),
+            size
+        );
+        match storage.upload(&file, cos_path).await {
+            Ok(()) => {
+                uploaded += 1;
+                info!("Uploaded {}/{}: {}", index + 1, total, file.display());
+            }
+            Err(e) => {
+                error!(
+                    "Upload failed {}/{} {}: {}",
+                    index + 1,
+                    total,
+                    file.display(),
+                    e
+                );
+                failed.push(format!("{} ({})", file.display(), e));
+            }
         }
     }
+
+    info!(
+        "Upload finished: {} uploaded, {} failed, {:.2}s elapsed",
+        uploaded,
+        failed.len(),
+        started.elapsed().as_secs_f64()
+    );
 
     if failed.is_empty() {
         Ok(())
