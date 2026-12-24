@@ -1,4 +1,4 @@
-use super::{Database, dump_to_file};
+use super::{Database, dump_to_file, validate_database_name};
 use crate::config::PostgreSqlConfig;
 use crate::error::Result;
 use chrono::Utc;
@@ -20,6 +20,7 @@ impl Deref for PostgreSql {
 #[async_trait::async_trait]
 impl Database for PostgreSql {
     async fn backup(&self, database_name: &str, backup_dir: &Path) -> Result<PathBuf> {
+        validate_database_name(database_name)?;
         let backup_filename = format!(
             "{}_{}.sql",
             database_name,
@@ -27,13 +28,13 @@ impl Database for PostgreSql {
         );
         let backup_path = backup_dir.join(&backup_filename);
 
-        // 确保备份目录存在
+        // Ensure the backup directory exists
         tokio::fs::create_dir_all(&backup_dir).await?;
 
-        // 使用pg_dump进行备份
+        // Use pg_dump to create the backup
         let mut cmd = tokio::process::Command::new("pg_dump");
 
-        cmd.arg("-w") // 从不提示输入密码，认证失败直接报错
+        cmd.arg("-w") // Never prompt for a password; fail immediately on authentication errors
             .arg("-h")
             .arg(&self.host)
             .arg("-p")

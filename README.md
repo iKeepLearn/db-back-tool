@@ -24,6 +24,9 @@
 sudo apt install p7zip-full
 ```
 
+默认不会自动安装 `7z`。如确实需要在 root 或免密 sudo 下自动安装，可设置环境变量
+`BACKUPDBTOOL_AUTO_INSTALL_7Z=1`。
+
 ---
 
 ## 快速开始
@@ -119,6 +122,21 @@ sudo apt install p7zip-full
 
   ![list](images/list.png)
 
+## 重新加密历史备份
+
+旧版本生成的 `.7z` 实际没有加密。先预览，确认后再加 `--apply`：
+
+```bash
+./backupdbtool --config config.yaml reencrypt
+./backupdbtool --config config.yaml reencrypt --apply
+```
+
+命令只处理符合 `{数据库名}_{YYYYmmdd}_{HHMMSS}.7z` 命名的备份，其他 `.7z` 会被跳过。
+执行期间请暂停定时任务。命令先处理本地备份目录，再处理云端，需要能下载对象的权限和足够的磁盘空间；
+预览模式也会把旧归档临时下载到本地的 `.reencrypt` 目录，结束后删除。
+`compress_password` 必须是有效密码（不能为空或包含换行），否则命令会在开始处理前失败。
+如果 bucket 开启了版本控制，旧的明文版本仍然存在，需要在控制台删除。
+
 ## 解密密码的传递方式
 
 下面示例里的 `-p password` 会出现在 `ps` 和 crontab 里。定时任务建议改用密码文件：
@@ -141,8 +159,8 @@ chmod 600 /path/to/password.txt
   使用加密配置文件
 
    ```bash
-  0 2 * * * /path/to/backupdbtool --config /path/to/encrypted.yaml -p password backup <database_name>
-  ```
+  0 2 * * * /path/to/backupdbtool --config /path/to/encrypted.yaml --password-file /path/to/password.txt backup <database_name>
+   ```
 
 
 - **每日凌晨 2:30 上传所有待上传备份**
@@ -154,10 +172,10 @@ chmod 600 /path/to/password.txt
   使用加密配置文件
 
    ```bash
-  30 2 * * * /path/to/backupdbtool --config /path/to/encrypted.yaml -p password upload --all
-  ```
+  30 2 * * * /path/to/backupdbtool --config /path/to/encrypted.yaml --password-file /path/to/password.txt upload --all
+   ```
 
-- **每周日凌晨 3 点删除所有两天前的备份以减少云存储成本**
+- **每周日凌晨 3 点清理过期备份（每个数据库保留最近 3 份）**
   ```bash
   0 3 * * 0 /path/to/backupdbtool --config /path/to/config.yaml delete --all
   ```
@@ -165,8 +183,8 @@ chmod 600 /path/to/password.txt
   使用加密配置文件
 
    ```bash
-   0 3 * * 0 /path/to/backupdbtool --config /path/to/encrypted.yaml -p password delete --all
-  ```
+   0 3 * * 0 /path/to/backupdbtool --config /path/to/encrypted.yaml --password-file /path/to/password.txt delete --all
+   ```
 
 > 请将 `/path/to/backupdbtool` 和 `/path/to/config.yaml` 替换为实际路径，`<database_name>` 替换为目标数据库名称。
 

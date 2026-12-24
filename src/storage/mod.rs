@@ -7,12 +7,10 @@ use std::cmp::Ordering;
 use std::path::Path;
 use tabled::Tabled;
 
-pub mod aliyun_oss;
 pub mod local_storage;
-pub mod s3_compatible;
-pub mod tencent_cos;
+pub mod object;
 
-/// 拼接对象 key：不管 `cos_path` 末尾有没有 `/`，结果都一致。
+/// Join object keys so the result is the same whether `cos_path` ends with `/` or not.
 pub fn object_key(cos_path: &str, file_name: &str) -> String {
     let prefix = cos_path.trim_end_matches('/');
     if prefix.is_empty() {
@@ -25,6 +23,7 @@ pub fn object_key(cos_path: &str, file_name: &str) -> String {
 #[async_trait::async_trait]
 pub trait Storage: Send + Sync {
     async fn upload(&self, file_path: &Path, cos_path: &str) -> Result<()>;
+    async fn download(&self, key: &str, dest: &Path) -> Result<()>;
     async fn list(&self, key: &str) -> Result<Vec<CosItem>>;
     async fn delete(&self, backup_name: &str) -> Result<()>;
 }
@@ -59,7 +58,11 @@ impl Ord for CosItem {
 impl Tabled for CosItem {
     const LENGTH: usize = 3;
     fn headers() -> Vec<Cow<'static, str>> {
-        vec![Borrowed("文件路径"), Borrowed("修改时间"), Borrowed("大小")]
+        vec![
+            Borrowed("File Path"),
+            Borrowed("Modified"),
+            Borrowed("Size"),
+        ]
     }
     fn fields(&self) -> Vec<Cow<'_, str>> {
         let human_size = format_size(self.size, DECIMAL);

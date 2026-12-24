@@ -1,4 +1,4 @@
-use super::{Database, dump_to_file};
+use super::{Database, dump_to_file, validate_database_name};
 use crate::config::MySqlConfig;
 use crate::error::Result;
 use chrono::Utc;
@@ -20,6 +20,7 @@ impl Deref for MySql {
 #[async_trait::async_trait]
 impl Database for MySql {
     async fn backup(&self, database_name: &str, backup_dir: &Path) -> Result<PathBuf> {
+        validate_database_name(database_name)?;
         let backup_filename = format!(
             "{}_{}.sql",
             database_name,
@@ -27,10 +28,10 @@ impl Database for MySql {
         );
         let backup_path = backup_dir.join(&backup_filename);
 
-        // 确保备份目录存在
+        // Ensure the backup directory exists
         tokio::fs::create_dir_all(&backup_dir).await?;
 
-        // 使用mysqldump进行备份
+        // Use mysqldump to create the backup
         let mut cmd = tokio::process::Command::new("mysqldump");
 
         cmd.arg("-h")
@@ -39,9 +40,9 @@ impl Database for MySql {
             .arg(self.port.to_string())
             .arg("-u")
             .arg(&self.username)
-            // InnoDB 用一致性快照导出，不锁写
+            // Use a consistent InnoDB snapshot without blocking writes
             .arg("--single-transaction")
-            // 默认不导出存储过程、函数和事件
+            // Include stored routines, functions, and events (not exported by default)
             .arg("--routines")
             .arg("--events")
             .arg(database_name)

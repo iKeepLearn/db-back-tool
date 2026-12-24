@@ -10,9 +10,27 @@ pub trait Database {
     async fn backup(&self, database_name: &str, backup_dir: &Path) -> Result<PathBuf>;
 }
 
-/// 运行 dump 命令，stdout 直接写入文件，不经过内存。
+/// Database names are used in backup file names and command arguments, so
+/// reject path separators and option prefixes.
+pub(crate) fn validate_database_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.starts_with('-')
+        || name.contains(['/', '\\', '\0'])
+        || name.chars().any(|c| c.is_control())
+    {
+        return Err(Error::InvalidConfig(format!(
+            "Unsafe database name: {name:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Run a dump command, writing stdout directly to a file instead of buffering it in memory.
 ///
-/// 失败时删除写了一半的文件。文件里是明文数据，Unix 下权限设为 0600。
+/// On failure, remove the partially written file. The file contains plaintext
+/// data; on Unix its permissions are set to 0600.
 async fn dump_to_file(mut cmd: Command, path: &Path, what: &str) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -20,7 +38,7 @@ async fn dump_to_file(mut cmd: Command, path: &Path, what: &str) -> Result<()> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let file = options.open(path)?;
 
-    // 不能用 `output()`：tokio 会把 stdout 重新接回管道
+    // Do not use `output()`: tokio would reconnect stdout to a pipe
     let result = async {
         let child = cmd
             .stdin(Stdio::null())
@@ -79,5 +97,14 @@ mod tests {
 
         assert!(result.unwrap_err().to_string().contains("oops"));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn test_validate_database_name() {
+        assert!(validate_database_name("app").is_ok());
+        assert!(validate_database_name("my_app").is_ok());
+        for name in ["", ".", "..", "-x", "a/b", "a\\b", "a\0b", "a\nb"] {
+            assert!(validate_database_name(name).is_err(), "{name:?}");
+        }
     }
 }

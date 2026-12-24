@@ -19,17 +19,17 @@ pub async fn backup_database(
     password: &str,
     notify: Option<WebHookNotify>,
 ) -> Result<()> {
-    // 0. 检查并按需自动安装 7z (p7zip-full)
+    // 0. Ensure 7z (p7zip-full) is installed
     compression::ensure_7z_installed().await?;
 
-    // 1. 备份数据库
+    // 1. Back up the database
     let backup_file = db.backup(database_name, back_dir).await?;
     info!("Database backup created: {:?}", backup_file);
 
-    // 2. 压缩并加密
+    // 2. Compress and encrypt
     let compressed = compression::compress_and_encrypt(&backup_file, password).await;
 
-    // 3. 无论压缩成败都删除明文 SQL
+    // 3. Remove the plaintext SQL file even if compression fails
     if let Err(e) = tokio::fs::remove_file(&backup_file).await {
         error!("Failed to remove temporary SQL file: {}", e);
     }
@@ -37,7 +37,7 @@ pub async fn backup_database(
 
     if let Some(notify) = notify {
         notify
-            .send_or_log(format!("数据库 {} 备份成功", database_name))
+            .send_or_log(format!("Database {} backup succeeded", database_name))
             .await;
     }
 
@@ -56,7 +56,7 @@ pub async fn upload_to_cos(
     notify: Option<WebHookNotify>,
 ) -> Result<()> {
     if let Some(file_path) = file {
-        // 上传单个文件
+        // Upload a single file
         let path = PathBuf::from(&file_path);
         if !path.exists() {
             return Err(Error::FileNotFound(path));
@@ -69,14 +69,18 @@ pub async fn upload_to_cos(
                 message: e.to_string(),
             })?;
         if let Some(notify) = notify {
-            notify.send_or_log(format!("{} 上传成功", file_path)).await;
+            notify
+                .send_or_log(format!("{} uploaded successfully", file_path))
+                .await;
         }
         info!("File uploaded successfully: {}", file_path);
     } else if all {
-        // 上传所有备份文件
+        // Upload all backup files
         utils::upload_all_backups(&config.get_backup_dir(), storage, &config.cos_path).await?;
         if let Some(notify) = notify {
-            notify.send_or_log("所有备份文件上传成功").await;
+            notify
+                .send_or_log("All backup files uploaded successfully")
+                .await;
         }
         info!("All backups uploaded successfully");
     } else {
@@ -88,10 +92,10 @@ pub async fn upload_to_cos(
     Ok(())
 }
 
-/// `delete` 命令。
+/// `delete` command.
 ///
-/// `local_dir` 是上传前的本地备份目录；provider 为 local 时传 None，
-/// 因为那时 storage 本身就是备份目录。
+/// `local_dir` is the local backup directory before upload; pass None for the
+/// local provider, because storage itself is the backup directory.
 pub async fn delete_from_cos(
     key: Option<String>,
     all: bool,
@@ -100,7 +104,7 @@ pub async fn delete_from_cos(
     local_dir: Option<&Path>,
 ) -> Result<()> {
     if let Some(key_str) = key {
-        // 只删指定的这一个，不做任何其他清理
+        // Delete only the specified key and do no other cleanup
         storage
             .delete(&key_str)
             .await
@@ -110,7 +114,7 @@ pub async fn delete_from_cos(
             })?;
         info!("File deleted successfully: {}", key_str);
     } else if all {
-        // 先列远端：列表失败时本地和远端都不删
+        // List remote first: if listing fails, delete nothing locally or remotely
         let files = storage
             .list(prefix)
             .await
@@ -120,9 +124,23 @@ pub async fn delete_from_cos(
             utils::cleanup_old_backups(dir, &files).await?;
         }
 
-        // 空文件是坏备份，不计入保留份数
+        // Empty files are broken backups and do not count toward retention,
+        // but they are still cleaned up after they expire
         let names = files.iter().filter(|f| f.size > 0).map(|f| f.key.as_str());
-        for key in utils::expired_backups(names) {
+        let mut expired = utils::expired_backups(names);
+        expired.extend(
+            files
+                .iter()
+                .filter(|f| {
+                    f.size == 0
+                        && f.key
+                            .rsplit('/')
+                            .next()
+                            .is_some_and(utils::is_expired_backup)
+                })
+                .map(|f| f.key.as_str()),
+        );
+        for key in expired {
             storage
                 .delete(key)
                 .await
@@ -204,7 +222,7 @@ mod tests {
     use super::*;
     use crate::storage::local_storage::LocalStorage;
 
-    /// 回归测试：`delete --key` 曾经会顺带删光本地所有 *.7z。
+    /// Regression test: `delete --key` used to delete every local *.7z file.
     #[tokio::test]
     async fn test_delete_key_removes_only_that_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -212,7 +230,9 @@ mod tests {
         let other = dir.path().join("app_20200102_000000.7z");
         fs::write(&target, "a").unwrap();
         fs::write(&other, "b").unwrap();
-        let storage = LocalStorage::new(dir.path().to_str().unwrap()).await;
+        let storage = LocalStorage::new(dir.path().to_str().unwrap())
+            .await
+            .unwrap();
 
         let key = Some("app_20200101_000000.7z".to_string());
         delete_from_cos(key, false, &storage, "db/", None)
@@ -221,5 +241,24 @@ mod tests {
 
         assert!(!target.exists());
         assert!(other.exists());
+    }
+
+    #[tokio::test]
+    async fn test_delete_all_removes_old_empty_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("app_20200101_000000.7z");
+        let good = dir.path().join("app_20200102_000000.7z");
+        fs::write(&empty, b"").unwrap();
+        fs::write(&good, "data").unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap())
+            .await
+            .unwrap();
+
+        delete_from_cos(None, true, &storage, "*.7z", None)
+            .await
+            .unwrap();
+
+        assert!(!empty.exists());
+        assert!(good.exists());
     }
 }

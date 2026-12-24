@@ -1,41 +1,42 @@
 app:
-  backup_dir: "backup_dir"                   # 本地备份文件存储目录
-  db_type: "postgresql"                      # 数据库类型: postgresql 或 mysql
-  cos_provider: "tencent_cos"                # 云存储服务提供商: tencent_cos 或 aliyun_oss 或 s3
-  cos_path: "db/"                            # 云存储中的备份文件路径前缀
-  compress_password: "password"              # 备份压缩包加密密码
+  backup_dir: "backup_dir"                   # Local backup directory
+  db_type: "postgresql"                      # Database type: postgresql or mysql
+  cos_provider: "tencent_cos"                # Storage provider: tencent_cos, aliyun_oss, or s3
+  cos_path: "db/"                            # Prefix of backup file paths in object storage
+  compress_password: "password"              # Password used to encrypt backup archives
         
 tencent_cos:        
-  secret_id: "AKIDuhLs"                      # 腾讯云 COS SecretId
-  secret_key: "dGnCj8"                       # 腾讯云 COS SecretKey
-  region: "ap-shanghai"                      # 腾讯云 COS 区域
-  bucket: "bucket-1234567"                   # 腾讯云 COS 存储桶名称
+  secret_id: "AKIDuhLs"                      # Tencent COS SecretId
+  secret_key: "dGnCj8"                       # Tencent COS SecretKey
+  region: "ap-shanghai"                      # Tencent COS region
+  bucket: "bucket-1234567"                   # Tencent COS bucket name
         
 postgresql:        
-  host: "localhost"                          # PostgreSQL 数据库主机地址
-  port: 5432                                 # PostgreSQL 端口
-  username: "postgres"                       # PostgreSQL 用户名
-  password: "postgres"                       # PostgreSQL 密码
+  host: "localhost"                          # PostgreSQL host
+  port: 5432                                 # PostgreSQL port
+  username: "postgres"                       # PostgreSQL username
+  password: "postgres"                       # PostgreSQL password
         
 mysql:        
-  host: "localhost"                          # MySQL 数据库主机地址
-  port: 3306                                 # MySQL 端口
-  username: "root"                           # MySQL 用户名
-  password: "password"                       # MySQL 密码
+  host: "localhost"                          # MySQL host
+  port: 3306                                 # MySQL port
+  username: "root"                           # MySQL username
+  password: "password"                       # MySQL password
         
 aliyun_oss:        
-  secret_id: "AKIDuhLs"                      # 阿里云 OSS AccessKeyId
-  secret_key: "dGnCj8"                       # 阿里云 OSS AccessKeySecret
-  end_point: "oss-cn-shanghai.aliyuncs.com"  # 阿里云 OSS Endpoint
-  bucket: "bucket-1234567"                   # 阿里云 OSS 存储桶名称
+  secret_id: "AKIDuhLs"                      # Aliyun OSS AccessKeyId
+  secret_key: "dGnCj8"                       # Aliyun OSS AccessKeySecret
+  end_point: "oss-cn-shanghai.aliyuncs.com"  # Aliyun OSS endpoint
+  bucket: "bucket-1234567"                   # Aliyun OSS bucket name
 
 s3:        
-  secret_id: "AKIDuhLs"                      # s3 协议兼容 OSS AccessKeyId
-  secret_key: "dGnCj8"                       # s3 协议兼容 OSS AccessKeySecret
-  end_point: "oss-cn-shanghai.aliyuncs.com"  # s3 协议兼容 OSS Endpoint,与 region 二选一，没有该项请填写 null
-  bucket: "bucket-1234567"                   # s3 协议兼容 OSS 存储桶名称
-  region: "ap-shanghai"                      # s3 协议兼容 OSS 区域,与 end_point 二选一，没有该项请填写 null
+  secret_id: "AKIDuhLs"                      # S3-compatible AccessKeyId
+  secret_key: "dGnCj8"                       # S3-compatible AccessKeySecret
+  end_point: "oss-cn-shanghai.aliyuncs.com"  # S3-compatible endpoint; use either end_point or region, or null if not set
+  bucket: "bucket-1234567"                   # S3-compatible bucket name
+  region: "ap-shanghai"                      # S3-compatible region; use either end_point or region, or null if not set
+  path_style: false                          # Set to true for services such as MinIO that only support path-style access
 
-webhook:                                     # Webhook 配置 如果没有需要可以删除该项
-  url: "https://api.com/webhook"             # Webhook URL, 例如: https://api.com/webhook
-  token: "ISRv"                              # Webhook 验证令牌, 例如: ISRv
+webhook:                                     # Webhook configuration; remove this section if not needed
+  url: "https://api.com/webhook"             # Webhook URL, e.g. https://api.com/webhook
+  token: "ISRv"                              # Webhook verification token, e.g. ISRv

@@ -26,6 +26,35 @@ pub fn resolve_path(path_str: &str) -> Result<PathBuf> {
     }
 }
 
+/// Create the backup directory. On Unix new directories use 0700, and existing
+/// directories are also tightened to 0700.
+pub async fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = tokio::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(path).await?;
+
+    let metadata = tokio::fs::metadata(path).await?;
+    if !metadata.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "Backup path is not a directory: {}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode != 0o700 {
+            let mut permissions = metadata.permissions();
+            permissions.set_mode(0o700);
+            tokio::fs::set_permissions(path, permissions).await?;
+        }
+    }
+    Ok(())
+}
+
 pub fn is_yesterday_before(date: DateTime<Utc>) -> bool {
     let today = Utc::now().date_naive();
     let yesterday = today.pred_opt();
@@ -35,18 +64,19 @@ pub fn is_yesterday_before(date: DateTime<Utc>) -> bool {
     }
 }
 
-/// 串行上传全部备份。单个失败不中断其余文件，但最后必须返回错误，
-/// 让 cron 和 webhook 知道备份没有全部上云。
+/// Upload all backups sequentially. A single failure does not stop the
+/// remaining files, but an error is returned at the end so cron and webhook
+/// know that not all backups were uploaded.
 pub async fn upload_all_backups(
     backup_dir: &Path,
     storage: Arc<dyn Storage>,
     cos_path: &str,
 ) -> Result<()> {
     let mut failed = Vec::new();
-    // 串行：同一时间只有一个备份文件在内存里
+    // Sequential: only one backup file is in memory at a time
     for file in local_backups(backup_dir)? {
         if let Err(e) = storage.upload(&file, cos_path).await {
-            error!("上传失败 {}: {}", file.display(), e);
+            error!("Upload failed {}: {}", file.display(), e);
             failed.push(format!("{} ({})", file.display(), e));
         }
     }
@@ -54,37 +84,51 @@ pub async fn upload_all_backups(
     if failed.is_empty() {
         Ok(())
     } else {
-        Err(Error::Storage(format!("上传失败: {}", failed.join(", "))))
+        Err(Error::Storage(format!(
+            "Upload failed: {}",
+            failed.join(", ")
+        )))
     }
 }
 
 fn local_backups(backup_dir: &Path) -> Result<Vec<PathBuf>> {
+    if !std::fs::metadata(backup_dir)?.is_dir() {
+        return Err(Error::InvalidConfig(format!(
+            "Backup directory does not exist or is not a directory: {}",
+            backup_dir.display()
+        )));
+    }
     let pattern = backup_dir.join("*.7z").to_string_lossy().to_string();
     let files = glob(&pattern).map_err(|e| Error::PathResolution(e.to_string()))?;
-    // 目录读取出错要报出来，不能当作“没有文件”
+    // Report directory read errors instead of treating them as "no files"
     files
         .map(|f| f.map_err(|e| Error::PathResolution(e.to_string())))
         .collect()
 }
 
-/// 每个数据库至少保留最近这么多份备份，不管有多旧。
+/// Minimum number of recent backups to keep per database, regardless of age.
 pub const KEEP_LATEST: usize = 3;
 
-/// 解析 `{数据库名}_{YYYYmmdd}_{HHMMSS}.7z`。不符合格式的返回 None。
-fn parse_backup_name(name: &str) -> Option<(&str, DateTime<Utc>)> {
+/// Parse `{database}_{YYYYmmdd}_{HHMMSS}.7z`. Returns None if the name does not match.
+pub fn parse_backup_name(name: &str) -> Option<(&str, DateTime<Utc>)> {
     let stem = name.strip_suffix(".7z")?;
-    // 数据库名本身可能带下划线，所以从右边切
+    // The database name itself may contain underscores, so split from the right
     let mut parts = stem.rsplitn(3, '_');
     let (time, date, db) = (parts.next()?, parts.next()?, parts.next()?);
     let taken_at = NaiveDateTime::parse_from_str(&format!("{date}{time}"), "%Y%m%d%H%M%S").ok()?;
     Some((db, taken_at.and_utc()))
 }
 
-/// 从文件名列表里挑出可以删除的过期备份。
+/// Whether this is a backup named by this tool and its timestamp is before yesterday.
+pub fn is_expired_backup(name: &str) -> bool {
+    parse_backup_name(name).is_some_and(|(_, taken_at)| is_yesterday_before(taken_at))
+}
+
+/// Choose expired backups from a list of file names.
 ///
-/// - 只处理本工具命名格式的文件，其他文件永远不删
-/// - 时间取自文件名，重复上传不会让旧备份“变新”
-/// - 按数据库分组，各自保留最近 `KEEP_LATEST` 份
+/// - Only files matching this tool's naming format are considered; other files are never deleted
+/// - Timestamps come from the file name, so re-uploading does not make an old backup look new
+/// - Group by database and keep the latest `KEEP_LATEST` backups for each
 pub fn expired_backups<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
     let mut by_db: HashMap<&str, Vec<(DateTime<Utc>, &str)>> = HashMap::new();
     for name in names {
@@ -96,7 +140,7 @@ pub fn expired_backups<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'a 
 
     let mut expired = Vec::new();
     for mut backups in by_db.into_values() {
-        backups.sort_by(|a, b| b.cmp(a)); // 新的在前
+        backups.sort_by(|a, b| b.cmp(a)); // Newest first
         expired.extend(
             backups
                 .into_iter()
@@ -108,26 +152,49 @@ pub fn expired_backups<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'a 
     expired
 }
 
-/// 清理本地过期备份，但只删远端已确认存在（同名且大小一致）的文件。
+/// Remove expired local backups, but only when the remote copy is confirmed to
+/// exist (same name and size).
 pub async fn cleanup_old_backups(backup_dir: &Path, remote: &[CosItem]) -> Result<()> {
     let files = local_backups(backup_dir)?;
-    let names: Vec<&str> = files
-        .iter()
-        .filter_map(|p| p.file_name()?.to_str())
-        .collect();
-
-    for name in expired_backups(names) {
-        let path = backup_dir.join(name);
+    let mut entries = Vec::new();
+    for path in files {
         let size = tokio::fs::metadata(&path).await?.len();
-        let uploaded = remote
-            .iter()
-            .any(|item| item.key.rsplit('/').next() == Some(name) && item.size == size);
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        entries.push((path, name, size));
+    }
 
-        if !uploaded {
-            warn!("远端没有确认到该备份，本地保留: {}", path.display());
+    // Empty files are broken backups and do not count toward "keep the latest N";
+    // they are still cleaned up after they expire.
+    let non_empty: Vec<&str> = entries
+        .iter()
+        .filter(|(_, _, size)| *size > 0)
+        .map(|(_, name, _)| name.as_str())
+        .collect();
+    let expired = expired_backups(non_empty);
+
+    for (path, name, size) in &entries {
+        let should_delete = if *size > 0 {
+            expired.contains(&name.as_str())
+        } else {
+            is_expired_backup(name)
+        };
+        if !should_delete {
             continue;
         }
-        tokio::fs::remove_file(&path).await?;
+        let uploaded = remote
+            .iter()
+            .any(|item| item.key.rsplit('/').next() == Some(name.as_str()) && item.size == *size);
+
+        if !uploaded {
+            warn!(
+                "Remote copy not confirmed, keeping local file: {}",
+                path.display()
+            );
+            continue;
+        }
+        tokio::fs::remove_file(path).await?;
         info!("Removed old backup: {}", path.display());
     }
     Ok(())
@@ -135,7 +202,7 @@ pub async fn cleanup_old_backups(backup_dir: &Path, remote: &[CosItem]) -> Resul
 
 pub fn list_table(files: Vec<CosItem>) -> Result<()> {
     let table = Table::new(&files).to_string();
-    println!("=== COS 文件列表 ===");
+    println!("=== Object file list ===");
     println!("{}", table);
     Ok(())
 }
@@ -183,7 +250,8 @@ mod tests {
             "db/app_20200102_000000.7z",
             "db/app_20200103_000000.7z",
             "db/app_20200104_000000.7z",
-            // 另一个库很久没备份成功了，仅有的一份不能删
+            // Another database has not had a successful backup for a long time;
+            // keep its only copy
             "db/my_shop_20190101_000000.7z",
             "db/config.yaml",
             "db/manual.7z",
@@ -200,7 +268,8 @@ mod tests {
         for name in &names {
             std::fs::write(dir.path().join(name), "data").unwrap();
         }
-        // 过期的是第 1、2 份；远端只有第 1 份是完整的，第 2 份大小不对
+        // The first two backups are expired; only the first is complete remotely,
+        // and the second has a different size
         let item = |name: &str, size| CosItem {
             key: format!("db/{name}"),
             last_modified: Utc::now(),
@@ -212,17 +281,23 @@ mod tests {
 
         assert!(!dir.path().join(&names[0]).exists());
         for name in &names[1..] {
-            assert!(dir.path().join(name).exists(), "{name} 不应被删");
+            assert!(
+                dir.path().join(name).exists(),
+                "{name} should not be deleted"
+            );
         }
     }
 
-    /// 上传总是失败的存储。
+    /// Storage whose upload always fails.
     struct FailingStorage;
 
     #[async_trait::async_trait]
     impl Storage for FailingStorage {
         async fn upload(&self, _: &Path, _: &str) -> Result<()> {
             Err(Error::Storage("boom".to_string()))
+        }
+        async fn download(&self, _: &str, _: &Path) -> Result<()> {
+            Ok(())
         }
         async fn list(&self, _: &str) -> Result<Vec<CosItem>> {
             Ok(vec![])
@@ -238,6 +313,16 @@ mod tests {
         File::create(dir.path().join("app_20200101_000000.7z")).unwrap();
 
         let result = upload_all_backups(dir.path(), Arc::new(FailingStorage), "db/").await;
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_upload_all_missing_dir_is_error() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("missing");
+
+        let result = upload_all_backups(&missing, Arc::new(FailingStorage), "db/").await;
 
         assert!(result.is_err());
     }

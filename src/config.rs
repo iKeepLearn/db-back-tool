@@ -4,24 +4,13 @@ use crate::database::{mysql::MySql, postgresql::PostgreSql};
 use crate::error::{Error, Result};
 use crate::notify::webhook::WebHookNotify;
 use crate::storage::Storage;
-use crate::storage::aliyun_oss::AliyunOss;
 use crate::storage::local_storage::LocalStorage;
-use crate::storage::s3_compatible::S3Oss;
-use crate::storage::tencent_cos::TencentCos;
+use crate::storage::object::ObjectStorage;
+use crate::utils::create_private_dir;
 use config::{Config, File};
 use serde::Deserialize;
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-
-/// 创建备份目录。Unix 下新建的目录权限为 0700，已存在的目录不改动。
-async fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    let mut builder = tokio::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    builder.mode(0o700);
-    builder.create(path).await
-}
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct AllConfig {
@@ -66,6 +55,9 @@ pub struct S3OssConfig {
     pub end_point: Option<String>,
     pub bucket: String,
     pub region: Option<String>,
+    /// Set to true for services such as MinIO that only support path-style access
+    #[serde(default)]
+    pub path_style: bool,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -127,12 +119,9 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    pub async fn confirm_backup_dir(&self) {
-        let home_dir: PathBuf = AppConfig::default().backup_dir;
-        let result = create_private_dir(&self.backup_dir).await;
-        if result.is_err() {
-            create_private_dir(&home_dir).await.unwrap();
-        }
+    pub async fn confirm_backup_dir(&self) -> Result<()> {
+        create_private_dir(&self.backup_dir).await?;
+        Ok(())
     }
 
     pub fn get_backup_dir(&self) -> PathBuf {
@@ -151,35 +140,22 @@ impl AppConfig {
             }
         }
     }
-    pub async fn storage(&self, config: &AllConfig) -> Arc<dyn Storage> {
-        match self.cos_provider {
-            CosProvider::TencentCos => {
-                let config = &config.tencent_cos;
-                let storage = TencentCos::new(config);
-                Arc::new(storage) as Arc<dyn Storage>
-            }
-            CosProvider::AliyunOss => {
-                let config = &config.aliyun_oss;
-                let storage = AliyunOss::new(config);
-                Arc::new(storage) as Arc<dyn Storage>
-            }
+    pub async fn storage(&self, config: &AllConfig) -> Result<Arc<dyn Storage>> {
+        Ok(match self.cos_provider {
+            CosProvider::TencentCos => Arc::new(ObjectStorage::tencent(&config.tencent_cos)?),
+            CosProvider::AliyunOss => Arc::new(ObjectStorage::aliyun(&config.aliyun_oss)?),
+            CosProvider::S3 => Arc::new(ObjectStorage::s3(&config.s3)?),
             CosProvider::LocalStorage => {
                 let path = &config.app.get_backup_dir();
-                let storage = LocalStorage::new(path.to_str().unwrap()).await;
-                Arc::new(storage) as Arc<dyn Storage>
+                Arc::new(LocalStorage::new(&path.to_string_lossy()).await?)
             }
-            CosProvider::S3 => {
-                let config = &config.s3;
-                let storage = S3Oss::new(config);
-                Arc::new(storage) as Arc<dyn Storage>
-            }
-        }
+        })
     }
 }
 
 pub fn get_all_config(config_path: &str, password: Option<String>) -> Result<AllConfig> {
     if let Some(pwd) = password {
-        // 如果提供了密码，尝试解密配置文件
+        // If a password was provided, try to decrypt the config file
         let encrypted_path = PathBuf::from(config_path);
         let config = decrypt_yaml_file(&encrypted_path, &pwd).map_err(|_e| {
             Error::Config(config::ConfigError::NotFound(
@@ -189,7 +165,7 @@ pub fn get_all_config(config_path: &str, password: Option<String>) -> Result<All
         return Ok(config);
     }
     let config_builder = Config::builder()
-        // 加载配置文件
+        // Load the config file
         .add_source(File::with_name(config_path))
         .build()?;
 
@@ -197,10 +173,14 @@ pub fn get_all_config(config_path: &str, password: Option<String>) -> Result<All
     Ok(config)
 }
 
-pub fn get_webhook(config: &AllConfig) -> Option<WebHookNotify> {
-    config.webhook.as_ref().map(|webhook_config| {
-        WebHookNotify::new(webhook_config.url.clone(), webhook_config.token.clone())
-    })
+pub fn get_webhook(config: &AllConfig) -> Result<Option<WebHookNotify>> {
+    config
+        .webhook
+        .as_ref()
+        .map(|webhook_config| {
+            WebHookNotify::new(webhook_config.url.clone(), webhook_config.token.clone())
+        })
+        .transpose()
 }
 
 #[cfg(test)]
@@ -223,7 +203,35 @@ mod tests {
         assert_eq!(mode & 0o777, 0o700);
     }
 
-    /// 换 YAML 库后，加密配置仍要能原样读回。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_existing_backup_dir_permissions_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("backups");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        create_private_dir(&path).await.unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[tokio::test]
+    async fn test_confirm_backup_dir_reports_error() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("not_a_dir");
+        std::fs::write(&file, "x").unwrap();
+        let app = AppConfig {
+            backup_dir: file.join("backups"),
+            ..AppConfig::default()
+        };
+
+        assert!(app.confirm_backup_dir().await.is_err());
+    }
+
+    /// After switching YAML libraries, encrypted config must still round-trip.
     #[test]
     fn test_encrypted_config_roundtrip() {
         let dir = tempdir().unwrap();
@@ -238,11 +246,11 @@ mod tests {
 
     #[test]
     fn test_get_all_config() {
-        // 创建一个临时目录
+        // Create a temporary directory
         let dir = tempdir().unwrap();
         let file_path = dir.path().join("test_config.toml");
 
-        // 构造一个配置文件内容
+        // Build a config file content
         let config_content = r#"
             [app]
             backup_dir = "/tmp/dbbackup"
@@ -283,14 +291,14 @@ mod tests {
               region = "ap-shanghai"                     
         "#;
 
-        // 写入临时配置文件
+        // Write the temporary config file
         let mut file = StdFile::create(&file_path).unwrap();
         file.write_all(config_content.as_bytes()).unwrap();
 
-        // 调用get_all_config
+        // Call get_all_config
         let config = get_all_config(file_path.to_str().unwrap(), None).unwrap();
 
-        // 断言配置内容
+        // Assert the config content
         assert_eq!(config.app.backup_dir, PathBuf::from("/tmp/dbbackup"));
         assert_eq!(config.app.db_type, DbType::Postgresql);
         assert_eq!(config.app.cos_provider, CosProvider::TencentCos);

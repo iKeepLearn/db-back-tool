@@ -241,7 +241,7 @@ async fn detect_privilege() -> PrivilegeLevel {
     }
 
     if is_command_in_path("sudo") {
-        // 先检测免密 sudo，避免在 cron/非交互环境下阻塞
+        // Check for passwordless sudo first to avoid blocking in cron/non-interactive environments
         let passwordless = Command::new("sudo")
             .arg("-n")
             .arg("true")
@@ -257,7 +257,7 @@ async fn detect_privilege() -> PrivilegeLevel {
             return PrivilegeLevel::Sudo;
         }
 
-        // 仅在交互式终端下尝试 sudo -v 获取权限
+        // Only try sudo -v to acquire privileges in an interactive terminal
         if std::io::stdin().is_terminal() {
             let interactive_sudo = Command::new("sudo")
                 .arg("-v")
@@ -330,11 +330,12 @@ pub fn manual_install_command(os: &OsType) -> String {
         OsType::OpenSuse => "sudo zypper --non-interactive install p7zip-full".to_string(),
         OsType::MacOs => "brew install p7zip".to_string(),
         OsType::Windows => {
-            "winget install -e --id 7zip.7zip (或 choco install 7zip，安装后请将 7z 添加到 PATH)"
+            "winget install -e --id 7zip.7zip (or choco install 7zip; add 7z to PATH after installation)"
                 .to_string()
         }
         OsType::LinuxUnknown(_) | OsType::Other(_) => {
-            "请使用系统包管理器安装 p7zip-full / p7zip，并确保 7z 命令在 PATH 中可用".to_string()
+            "Install p7zip-full / p7zip with your system package manager and make sure the 7z command is available in PATH"
+                .to_string()
         }
     }
 }
@@ -344,14 +345,14 @@ pub fn format_manual_install_message(os: &OsType) -> String {
     match os {
         OsType::LinuxUnknown(_) | OsType::Other(_) => {
             format!(
-                "未检测到 7z (p7zip-full)，当前系统为 {}。{}",
+                "7z (p7zip-full) was not found. Current OS: {}. {}",
                 os.display_name(),
                 cmd
             )
         }
         _ => {
             format!(
-                "未检测到 7z (p7zip-full)，当前系统为 {}，请执行以下命令安装后重试：\n  {}",
+                "7z (p7zip-full) was not found. Current OS: {}, please run the following command and retry:\n  {}",
                 os.display_name(),
                 cmd
             )
@@ -371,16 +372,39 @@ pub fn plan_7z_install(os: &OsType, privilege: PrivilegeLevel) -> InstallAction 
     }
 }
 
+/// Whether to automatically install 7z with the package manager as root/sudo.
+/// Disabled by default.
+fn auto_install_enabled() -> bool {
+    auto_install_enabled_value(env::var("BACKUPDBTOOL_AUTO_INSTALL_7Z").ok().as_deref())
+}
+
+fn auto_install_enabled_value(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        ["1", "true", "yes"]
+            .iter()
+            .any(|enabled| value.eq_ignore_ascii_case(enabled))
+    })
+}
+
 pub async fn ensure_7z_installed() -> Result<()> {
     if is_7z_installed() {
         return Ok(());
     }
 
-    warn!("7z (p7zip-full) is not installed, detecting OS and privileges...");
+    warn!("7z (p7zip-full) is not installed, detecting OS...");
     let os = detect_os();
-    let privilege = detect_privilege().await;
+    let mut privilege = None;
+    let action = if auto_install_enabled() {
+        let detected = detect_privilege().await;
+        privilege = Some(detected);
+        plan_7z_install(&os, detected)
+    } else {
+        InstallAction::ManualInstall {
+            message: format_manual_install_message(&os),
+        }
+    };
 
-    match plan_7z_install(&os, privilege) {
+    match action {
         InstallAction::AutoInstall { steps } => {
             info!(
                 "Detected {} with {:?} privileges; automatically installing p7zip-full...",
@@ -400,7 +424,7 @@ pub async fn ensure_7z_installed() -> Result<()> {
                         let manual = format_manual_install_message(&os);
                         error!("Failed to execute `{}`: {}\n{}", cmd_display, e, manual);
                         Error::Compression(format!(
-                            "自动安装 p7zip-full 失败 ({}): {}\n{}",
+                            "Failed to install p7zip-full automatically ({}): {}\n{}",
                             cmd_display, e, manual
                         ))
                     })?;
@@ -412,7 +436,7 @@ pub async fn ensure_7z_installed() -> Result<()> {
                         cmd_display, status, manual
                     );
                     return Err(Error::Compression(format!(
-                        "自动安装 p7zip-full 失败 ({} 退出码: {})。\n{}",
+                        "Failed to install p7zip-full automatically ({} exit status: {}).\n{}",
                         cmd_display, status, manual
                     )));
                 }
@@ -428,7 +452,7 @@ pub async fn ensure_7z_installed() -> Result<()> {
                     manual
                 );
                 Err(Error::Compression(format!(
-                    "安装命令已执行，但仍未在 PATH 中检测到 7z。\n{}",
+                    "Install command completed, but 7z is still not found in PATH.\n{}",
                     manual
                 )))
             }
@@ -440,60 +464,111 @@ pub async fn ensure_7z_installed() -> Result<()> {
     }
 }
 
-/// 执行一条 7z 命令，`stdin_data` 从标准输入喂给它（用于传密码）。
-///
-/// 密码不放进命令行参数，避免同机其他用户通过 `ps` 看到。
-async fn run_7z(mut cmd: Command, stdin_data: &str) -> Result<bool> {
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        // 7z 可能不读完输入就退出（broken pipe），成败以退出码为准
-        let _ = stdin.write_all(stdin_data.as_bytes()).await;
-    } // drop stdin，让 7z 读到 EOF，不会一直等输入
-    Ok(child.wait().await?.success())
-}
-
-/// 确认归档确实已加密，并且能用配置里的密码解开。
-async fn verify_encrypted(archive: &Path, password_line: &str) -> Result<()> {
-    // 用空密码列目录必须失败；成功说明归档是明文
-    let mut list = Command::new("7z");
-    list.arg("l").arg("-p").arg(archive).stderr(Stdio::null());
-    if run_7z(list, "").await? {
-        return Err(Error::Compression("归档未加密".to_string()));
-    }
-
-    // 用配置的密码做完整性测试
-    let mut test = Command::new("7z");
-    test.arg("t").arg(archive);
-    if !run_7z(test, password_line).await? {
-        return Err(Error::Compression("归档无法用配置的密码解开".to_string()));
+/// The compression password must not be empty or contain newlines.
+pub fn validate_password(password: &str) -> Result<()> {
+    if password.is_empty() || password.contains(['\n', '\r']) {
+        return Err(Error::InvalidConfig(
+            "compress_password cannot be empty or contain newlines".to_string(),
+        ));
     }
     Ok(())
 }
 
-pub async fn compress_and_encrypt(input_file: &Path, password: &str) -> Result<PathBuf> {
-    // 空密码等于不加密；换行会把密码截断。两者都直接拒绝
-    if password.is_empty() || password.contains(['\n', '\r']) {
-        return Err(Error::InvalidConfig(
-            "compress_password 不能为空，也不能包含换行".to_string(),
+/// Run a 7z command, feeding `stdin_data` to standard input (used for passwords).
+///
+/// Passwords are not placed on the command line, so other users on the same
+/// machine cannot see them through `ps`.
+async fn run_7z(mut cmd: Command, stdin_data: &str) -> Result<bool> {
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // 7z may exit before reading all input (broken pipe); the exit status decides success
+        let _ = stdin.write_all(stdin_data.as_bytes()).await;
+    } // Drop stdin so 7z reads EOF instead of waiting for more input
+    Ok(child.wait().await?.success())
+}
+
+/// Verify that the archive is really encrypted and can be opened with the configured password.
+async fn verify_encrypted(archive: &Path, password_line: &str) -> Result<()> {
+    // Listing with an empty password must fail; success means the archive is plaintext
+    let mut list = Command::new("7z");
+    list.arg("l").arg("-p").arg(archive).stderr(Stdio::null());
+    if run_7z(list, "").await? {
+        return Err(Error::Compression("Archive is not encrypted".to_string()));
+    }
+
+    // Test integrity with the configured password
+    let mut test = Command::new("7z");
+    test.arg("t").arg(archive);
+    if !run_7z(test, password_line).await? {
+        return Err(Error::Compression(
+            "Archive cannot be opened with the configured password".to_string(),
         ));
     }
+    Ok(())
+}
+
+/// Whether the archive can be opened without a password. When it cannot, also
+/// confirm that the configured password is correct.
+pub async fn is_plaintext(archive: &Path, password: &str) -> Result<bool> {
+    let mut list = Command::new("7z");
+    list.arg("l").arg("-p").arg(archive).stderr(Stdio::null());
+    if run_7z(list, "").await? {
+        return Ok(true);
+    }
+    verify_encrypted(archive, &format!("{password}\n")).await?;
+    Ok(false)
+}
+
+/// Extract the only file in the archive.
+pub async fn extract_single(archive: &Path, password: &str, out_dir: &Path) -> Result<PathBuf> {
+    let mut output = std::ffi::OsString::from("-o");
+    output.push(out_dir);
+    let mut cmd = Command::new("7z");
+    cmd.arg("e").arg("-y").arg(output).arg(archive);
+    if !run_7z(cmd, &format!("{password}\n")).await? {
+        return Err(Error::Compression("Extraction failed".to_string()));
+    }
+    let mut entries = std::fs::read_dir(out_dir)?;
+    match (entries.next(), entries.next()) {
+        (Some(entry), None) => {
+            let entry = entry?;
+            let path = entry.path();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut permissions = entry.metadata()?.permissions();
+                permissions.set_mode(0o600);
+                std::fs::set_permissions(&path, permissions)?;
+            }
+            Ok(path)
+        }
+        _ => Err(Error::Compression(
+            "Archive must contain exactly one file".to_string(),
+        )),
+    }
+}
+
+pub async fn compress_and_encrypt(input_file: &Path, password: &str) -> Result<PathBuf> {
+    // An empty password means no encryption; a newline truncates it. Reject both.
+    validate_password(password)?;
     ensure_7z_installed().await?;
 
     let output_path = input_file.with_extension("7z");
-    // 先写临时文件，验证通过才改名：`upload` 只匹配 *.7z，不会传走半成品
+    // Write to a temporary file first and rename only after verification:
+    // `upload` matches only *.7z and will not transfer a partial file
     let partial_path = input_file.with_extension("7z.partial");
-    // `7z a` 遇到已有文件会追加，先清掉上次残留
+    // `7z a` appends to an existing archive, so remove leftovers from a previous run
     let _ = tokio::fs::remove_file(&partial_path).await;
 
-    // 添加归档时 7z 可能要求确认一次密码，所以给两行
+    // 7z may ask to confirm the password when adding files, so provide two lines
     let password_twice = format!("{password}\n{password}\n");
 
     let mut cmd = Command::new("7z");
     cmd.arg("a")
         .arg("-t7z")
         .arg("-m0=lzma2")
-        .arg("-mhe=on") // 启用头部加密
-        .arg("-p") // 不带值：从 stdin 读密码
+        .arg("-mhe=on") // Enable header encryption
+        .arg("-p") // No value: read the password from stdin
         .arg(&partial_path)
         .arg(input_file);
 
@@ -799,8 +874,9 @@ PRETTY_NAME="MyCustomOS 1.0"
         );
     }
 
-    /// 回归测试：曾经用 `7Z_PASSWORD` 环境变量传密码，归档实际是明文。
-    /// 这里用独立的 7z 命令检查，不复用被测代码里的验证逻辑。
+    /// Regression test: the old code passed the password through the
+    /// `7Z_PASSWORD` environment variable, but the archive was actually plaintext.
+    /// This uses an independent 7z command rather than the code under test.
     #[tokio::test]
     async fn test_archive_is_really_encrypted() {
         let dir = tempfile::tempdir().unwrap();
@@ -820,7 +896,7 @@ PRETTY_NAME="MyCustomOS 1.0"
         };
         assert!(
             !extract("-p".to_string()).status.success(),
-            "空密码不应能解开"
+            "An empty password must not be able to open the archive"
         );
         assert_eq!(extract(format!("-p{password}")).stdout, b"SECRET");
     }
@@ -829,5 +905,23 @@ PRETTY_NAME="MyCustomOS 1.0"
     async fn test_empty_password_rejected() {
         let result = compress_and_encrypt(Path::new("/nonexistent.sql"), "").await;
         assert!(matches!(result, Err(Error::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn test_validate_password() {
+        assert!(validate_password(" pw ").is_ok());
+        assert!(validate_password("").is_err());
+        assert!(validate_password("a\nb").is_err());
+        assert!(validate_password("a\rb").is_err());
+    }
+
+    #[test]
+    fn test_auto_install_switch() {
+        assert!(!auto_install_enabled_value(None));
+        assert!(!auto_install_enabled_value(Some("0")));
+        assert!(!auto_install_enabled_value(Some("")));
+        assert!(auto_install_enabled_value(Some("1")));
+        assert!(auto_install_enabled_value(Some("true")));
+        assert!(auto_install_enabled_value(Some("YES")));
     }
 }

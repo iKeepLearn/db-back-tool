@@ -3,7 +3,10 @@ use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(name = "backupdbtool")]
-#[command(about = "PostgreSQL\\MySql database backup tool with COS upload", long_about = None)]
+#[command(
+    about = "PostgreSQL/MySQL database backup tool with object storage upload",
+    long_about = None
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
@@ -11,12 +14,13 @@ pub struct Cli {
     #[arg(short, long)]
     pub config: Option<String>,
 
-    /// Specific password for decryption config file
-    /// 命令行参数在 `ps` 里可见，定时任务请用 --password-file 或环境变量
+    /// Specific password for decryption config file.
+    ///
+    /// Command-line passwords are visible in `ps`. For scheduled jobs use --password-file or the environment variable.
     #[arg(short, long, env = "BACKUPDBTOOL_PASSWORD", hide_env_values = true)]
     pub password: Option<String>,
 
-    /// 从文件读取配置解密密码（建议 chmod 600）
+    /// Read the config decryption password from a file (chmod 600 recommended)
     #[arg(long, conflicts_with = "password")]
     pub password_file: Option<std::path::PathBuf>,
 }
@@ -29,7 +33,7 @@ pub enum Commands {
         database_name: String,
     },
 
-    /// Upload all backup files to COS
+    /// Upload backup files to storage
     Upload {
         /// Specific file to upload (optional)
         #[arg(short, long)]
@@ -40,24 +44,24 @@ pub enum Commands {
         all: bool,
     },
 
-    /// Delete yesterday before files from COS
+    /// Delete expired backups from storage
     Delete {
-        /// Specific file to delete (optional)
+        /// Specific key to delete (optional)
         #[arg(short, long)]
         key: Option<String>,
 
-        /// Delete all yesterday before files
+        /// Delete expired backups (keep latest 3 per database)
         #[arg(short, long, default_value_t = false)]
         all: bool,
     },
 
-    /// Encrypt a TOML configuration file
+    /// Encrypt a YAML configuration file
     Encrypt {
         /// Destination file for encrypted output
         #[arg(short, long)]
         destination: String,
 
-        /// 加密密码；不传则使用 --password-file 或环境变量
+        /// Encryption password; falls back to --password-file or the environment variable
         #[arg(short, long)]
         password: Option<String>,
     },
@@ -65,11 +69,18 @@ pub enum Commands {
     /// List available backups
     List,
 
+    /// Re-encrypt legacy unencrypted backups in place (preview by default)
+    Reencrypt {
+        /// Actually replace the files
+        #[arg(long)]
+        apply: bool,
+    },
+
     /// Show tool version
     Version,
 }
 
-/// 合并两种密码来源。只去掉文件末尾的换行，空格是密码的一部分。
+/// Merge the two password sources. Only trailing newlines are stripped; spaces are part of the password.
 pub fn resolve_password(
     password: Option<String>,
     password_file: Option<&std::path::Path>,
