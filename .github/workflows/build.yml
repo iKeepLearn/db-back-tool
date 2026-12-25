@@ -1,17 +1,22 @@
-
 name: Build and Release
 
 on:
   push:
+    # A tag run can only restore caches saved on the default branch, so master
+    # pushes are what fill the caches used by releases
+    branches: [master]
+    # Only when dependencies or this file change. GitHub ignores path filters
+    # for tag pushes, so releases always run
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/build.yml
     tags:
       - "v*"
   pull_request:
     branches: [master]
   # Manual run, to verify every platform before tagging
   workflow_dispatch:
-  # Enable if you also want CI on pushes to master:
-  # push:
-  #   branches: [master]
 
 env:
   CARGO_TERM_COLOR: always
@@ -144,6 +149,18 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # The VM syncs the workspace in and copies it back, so caching these two
+      # directories on the host also works for builds inside the VM
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v6
+        with:
+          path: |
+            .cargo-home/registry
+            target
+          key: bsd-${{ matrix.os }}-${{ hashFiles('Cargo.lock', '.github/workflows/build.yml') }}
+          # Fall back to the newest cache so only changed crates are rebuilt
+          restore-keys: bsd-${{ matrix.os }}-
+
       # `uses` cannot contain expressions, hence one step per system
       - name: Build in FreeBSD VM
         if: matrix.os == 'freebsd'
@@ -153,6 +170,8 @@ jobs:
           release: "15.2"
           prepare: pkg install -y rust 7-zip
           run: |
+            # Keep the registry inside the workspace so it gets cached
+            export CARGO_HOME="$PWD/.cargo-home"
             cargo test --locked
             cargo build --locked --release
 
@@ -166,6 +185,7 @@ jobs:
           run: |
             # pkg_add can exit 0 for a missing package, so check explicitly
             command -v 7z
+            export CARGO_HOME="$PWD/.cargo-home"
             cargo test --locked
             cargo build --locked --release
 
