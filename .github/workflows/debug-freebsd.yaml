@@ -24,22 +24,35 @@ jobs:
             ls -l "$(command -v 7z)"
             7z | head -3
 
-            # Compile first, so the wait below only covers the test itself
+            # Compile first, so the waits below only cover the tests
             cargo test --locked --no-run
 
-            cargo test --locked --lib test_reencrypt_plaintext_backup -- --nocapture &
-            test_pid=$!
-            sleep 60
+            # The hang may be timing dependent, so repeat the full suite
+            for round in 1 2 3 4 5 6 7 8 9 10; do
+              echo "=== round $round ==="
+              cargo test --locked > test.log 2>&1 &
+              cargo_pid=$!
+              waited=0
+              while kill -0 "$cargo_pid" 2>/dev/null && [ "$waited" -lt 90 ]; do
+                sleep 5
+                waited=$((waited + 5))
+              done
+              # Finished in time: try the next round
+              kill -0 "$cargo_pid" 2>/dev/null || { tail -5 test.log; continue; }
 
-            echo "=== process tree ==="
-            ps -axwwd -o pid,ppid,pgid,stat,wchan,command
-            # For every 7z still alive: open files and kernel stack
-            for pid in $(pgrep -f 7z); do
-              echo "=== 7z pid $pid ==="
-              procstat -f "$pid"
-              procstat -kk "$pid"
+              echo "=== HUNG ==="
+              cat test.log
+              ps -axwwd -o pid,ppid,pgid,stat,wchan,command
+              # The test binary, plus any child it has not exec'ed or reaped
+              for pid in $(pgrep -f 'target/debug/deps/|7z|sleep 30'); do
+                echo "=== pid $pid ==="
+                procstat -f "$pid"
+                procstat -kk "$pid"
+                # User-space stack of every thread (lldb is in the base system)
+                lldb --batch -p "$pid" -o "thread backtrace all"
+              done
+              pkill -f 'target/debug/deps/|7z'
+              kill "$cargo_pid"
+              break
             done
-
-            pkill -f 7z
-            kill "$test_pid"
             exit 0
