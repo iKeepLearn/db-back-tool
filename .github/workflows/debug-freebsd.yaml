@@ -1,0 +1,45 @@
+# Temporary workflow to find out where the FreeBSD test hangs.
+# Save as .github/workflows/debug-freebsd.yml, push to a branch named
+# `debug-freebsd`, and delete both once the cause is found.
+name: Debug FreeBSD hang
+
+on:
+  push:
+    branches: [debug-freebsd]
+
+jobs:
+  debug:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: vmactions/freebsd-vm@v1.6.1
+        with:
+          release: "15.2"
+          prepare: pkg install -y rust 7-zip
+          run: |
+            set +e
+            # Which 7z is this: a binary, a link or a wrapper script?
+            ls -l "$(command -v 7z)"
+            7z | head -3
+
+            # Compile first, so the wait below only covers the test itself
+            cargo test --locked --no-run
+
+            cargo test --locked --lib test_reencrypt_plaintext_backup -- --nocapture &
+            test_pid=$!
+            sleep 60
+
+            echo "=== process tree ==="
+            ps -axwwd -o pid,ppid,pgid,stat,wchan,command
+            # For every 7z still alive: open files and kernel stack
+            for pid in $(pgrep -f 7z); do
+              echo "=== 7z pid $pid ==="
+              procstat -f "$pid"
+              procstat -kk "$pid"
+            done
+
+            pkill -f 7z
+            kill "$test_pid"
+            exit 0
