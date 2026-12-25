@@ -2,9 +2,9 @@
 use crate::error::{Error, Result};
 // use sevenz_rust2::{compress_to_path_encrypted, Password};
 use std::env;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::{error, info, warn};
 
@@ -505,18 +505,31 @@ fn detach_from_terminal(cmd: &mut Command) {
 #[cfg(not(unix))]
 fn detach_from_terminal(_cmd: &mut Command) {}
 
+/// Largest input that is certain to fit in an empty pipe without blocking.
+const MAX_STDIN_BYTES: usize = 4096;
+
 /// Run a 7z command, feeding `stdin_data` to standard input (used for passwords).
 ///
 /// Passwords are not placed on the command line, so other users on the same
 /// machine cannot see them through `ps`.
 async fn run_7z(mut cmd: Command, stdin_data: &str) -> Result<bool> {
+    if stdin_data.len() > MAX_STDIN_BYTES {
+        return Err(Error::InvalidConfig(
+            "compress_password is too long".to_string(),
+        ));
+    }
+    // Fill the pipe and close the write end before the child starts. Writing
+    // through tokio after `spawn` can hang forever on FreeBSD: 7z may exit
+    // without reading (an unencrypted archive needs no password), and mio
+    // ignores the EPIPE from registering such a pipe, so no event ever arrives.
+    // Here the read end is still open, so the write cannot fail or block.
+    let (reader, mut writer) = std::io::pipe()?;
+    writer.write_all(stdin_data.as_bytes())?;
+    drop(writer); // 7z reads EOF after the data
+
     detach_from_terminal(&mut cmd);
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        // 7z may exit before reading all input (broken pipe); the exit status decides success
-        let _ = stdin.write_all(stdin_data.as_bytes()).await;
-    } // Drop stdin so 7z reads EOF instead of waiting for more input
-    Ok(crate::utils::await_child(child.wait()).await?.success())
+    let status = cmd.stdin(reader).stdout(Stdio::null()).status().await?;
+    Ok(status.success())
 }
 
 /// Verify that the archive is really encrypted and can be opened with the configured password.
@@ -956,6 +969,18 @@ PRETTY_NAME="MyCustomOS 1.0"
             "An empty password must not be able to open the archive"
         );
         assert_eq!(extract(format!("-p{password}")).stdout, b"SECRET");
+    }
+
+    /// A child that exits without reading stdin must not hang the caller. The
+    /// race only shows up on some systems (FreeBSD), hence the repetitions.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_child_ignoring_stdin_does_not_hang() {
+        for _ in 0..200 {
+            let run = run_7z(Command::new("true"), "pw\n");
+            let finished = tokio::time::timeout(std::time::Duration::from_secs(10), run).await;
+            assert!(finished.expect("run_7z hung").unwrap());
+        }
     }
 
     #[tokio::test]

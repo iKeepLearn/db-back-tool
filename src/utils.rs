@@ -11,24 +11,6 @@ use std::{
 use tabled::Table;
 use tracing::{error, info, warn};
 
-/// How often a pending child process is checked again.
-const CHILD_RECHECK: std::time::Duration = std::time::Duration::from_millis(500);
-
-/// Await a future that waits for a child process, polling it again periodically.
-///
-/// Outside Linux, tokio learns that a child exited from SIGCHLD. A lost
-/// notification leaves the child a zombie and the wait pending forever (seen on
-/// FreeBSD). Every poll also checks the child directly, so polling again
-/// recovers. This is not a timeout: long-running dumps are never interrupted.
-pub async fn await_child<F: std::future::Future>(future: F) -> F::Output {
-    tokio::pin!(future);
-    loop {
-        if let Ok(output) = tokio::time::timeout(CHILD_RECHECK, &mut future).await {
-            return output;
-        }
-    }
-}
-
 pub fn resolve_path(path_str: &str) -> Result<PathBuf> {
     let resolved_path = if path_str.starts_with("~") {
         let expanded_str = shellexpand::tilde(path_str);
@@ -279,25 +261,6 @@ mod tests {
     use std::env;
     use std::fs::File;
     use tempfile::tempdir;
-
-    /// A wake-up that never arrives must not leave the wait pending forever.
-    #[tokio::test]
-    async fn test_await_child_recovers_from_lost_wakeup() {
-        let mut polls = 0;
-        // Ready on the second poll, but never wakes the task itself
-        let lost = std::future::poll_fn(|_| {
-            polls += 1;
-            if polls < 2 {
-                std::task::Poll::Pending
-            } else {
-                std::task::Poll::Ready(())
-            }
-        });
-
-        tokio::time::timeout(std::time::Duration::from_secs(5), await_child(lost))
-            .await
-            .expect("await_child did not poll again");
-    }
 
     #[test]
     fn test_resolve_path_existing() {

@@ -87,7 +87,7 @@ async fn output_within(command: &mut Command, limit: Duration) -> Result<std::pr
     command
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    tokio::time::timeout(limit, crate::utils::await_child(command.output()))
+    tokio::time::timeout(limit, command.output())
         .await
         .map_err(|_| failed(format!("child process timed out after {limit:?}")))?
         .map_err(|e| failed(format!("child process cannot run: {e}")))
