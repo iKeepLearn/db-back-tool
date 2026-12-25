@@ -122,6 +122,19 @@ sudo apt install p7zip-full
 
   ![list](images/list.png)
 
+## 更新
+
+```bash
+./backupdbtool update --check   # 只检查是否有新版本
+./backupdbtool update           # 从 GitHub release 下载并替换当前可执行文件
+```
+
+不需要配置文件，也不会改动 `config.yaml`。需要已安装 `7z`，并且对可执行文件所在目录有写权限。
+OpenBSD 上请用完整路径执行。
+
+支持自动更新的平台：Linux x86_64 / aarch64（统一下载 musl 静态版）、FreeBSD x86_64、OpenBSD x86_64。
+macOS 和 Windows 没有预编译包，需要自行编译。
+
 ## 重新加密历史备份
 
 旧版本生成的 `.7z` 实际没有加密。先预览，确认后再加 `--apply`：

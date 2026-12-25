@@ -7,6 +7,8 @@ on:
       - "v*"
   pull_request:
     branches: [master]
+  # Manual run, to verify every platform before tagging
+  workflow_dispatch:
   # Enable if you also want CI on pushes to master:
   # push:
   #   branches: [master]
@@ -33,6 +35,17 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
+
+      # `update` requires the binary to report the tag's version, so fail
+      # before anything is published if they differ
+      - name: Check tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"
+            exit 1
+          fi
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2.9.3
@@ -64,20 +77,115 @@ jobs:
             "${APP_NAME}" \
             config.yaml
 
-          sha256sum "${APP_NAME}-linux-x86_64.zip" \
-            > SHA256SUMS.txt
-
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
         with:
           name: linux-x86_64
-          path: dist/*
+          # Upload only the zip so merged artifacts do not collide
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  # Statically linked binaries that do not depend on the distro's glibc version
+  build-musl:
+    name: Build Linux ${{ matrix.arch }} musl
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          # Native ARM runner, so no cross toolchain is needed
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.arch }}-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      - name: Install musl toolchain and 7z
+        run: sudo apt-get update && sudo apt-get install -y musl-tools p7zip-full
+
+      - name: Test
+        run: cargo test --locked --target "$TARGET"
+
+      - name: Build release
+        run: cargo build --locked --release --target "$TARGET"
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          zip -j "dist/${APP_NAME}-linux-${{ matrix.arch }}-musl.zip" \
+            "target/${TARGET}/release/${APP_NAME}" config.yaml
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.arch }}-musl
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  # GitHub has no BSD runners, so build and test inside a VM
+  build-bsd:
+    name: Build ${{ matrix.os }} x86_64
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [freebsd, openbsd]
+    steps:
+      - uses: actions/checkout@v7
+
+      # `uses` cannot contain expressions, hence one step per system
+      - name: Build in FreeBSD VM
+        if: matrix.os == 'freebsd'
+        uses: vmactions/freebsd-vm@v1.6.1
+        with:
+          # Pinned: package names can change between OS releases
+          release: "15.2"
+          prepare: pkg install -y rust 7-zip
+          run: |
+            cargo test --locked
+            cargo build --locked --release
+
+      - name: Build in OpenBSD VM
+        if: matrix.os == 'openbsd'
+        uses: vmactions/openbsd-vm@v1.4.9
+        with:
+          release: "8.0"
+          # The package is `7zip` since OpenBSD 8.0 (`p7zip` up to 7.9)
+          prepare: pkg_add -I rust 7zip
+          run: |
+            # pkg_add can exit 0 for a missing package, so check explicitly
+            command -v 7z
+            cargo test --locked
+            cargo build --locked --release
+
+      # The VM copies target/ back to the runner when it finishes
+      - name: Package
+        run: |
+          mkdir -p dist
+          zip -j "dist/${APP_NAME}-${{ matrix.os }}-x86_64.zip" \
+            "target/release/${APP_NAME}" config.yaml
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.os }}-x86_64
+          path: dist/*.zip
           if-no-files-found: error
           retention-days: 7
 
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, build-musl, build-bsd]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
 
@@ -88,8 +196,12 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@v8
         with:
-          name: linux-x86_64
           path: dist
+          merge-multiple: true
+
+      # One checksum file covering every platform
+      - name: Generate checksums
+        run: cd dist && sha256sum *.zip > SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3

@@ -1,6 +1,6 @@
 [package]
 name = "backupdbtool"
-version = "2.0.1"
+version = "2.1.1"
 edition = "2024"
 
 [lib]
@@ -30,15 +30,15 @@ humansize = "2.1.3"
 object_store = { version = "0.14", features = ["aws"] }
 libc = "0.2"
 futures = "0.3.34"
+semver = "1.0.28"
+sha2 = "0.11.3"
+tempfile = "3.27.0"
 aes-gcm = "0.11.1"
 rand = "0.10.5"
 argon2 = "0.6.0"
 serde_norway = "0.9"
 serde_with =  { version = "3.25.0", features = ["base64"] }
 # sevenz-rust2 = "0.18"
-
-[dev-dependencies]
-tempfile = "3.27.0"
 
 [profile.release]
 opt-level = 'z'    # Optimize for size

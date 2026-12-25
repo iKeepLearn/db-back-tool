@@ -76,6 +76,13 @@ pub enum Commands {
         apply: bool,
     },
 
+    /// Update this executable to the latest GitHub release
+    Update {
+        /// Only report whether a newer version exists
+        #[arg(long)]
+        check: bool,
+    },
+
     /// Show tool version
     Version,
 }

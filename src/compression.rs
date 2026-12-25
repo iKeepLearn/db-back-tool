@@ -333,6 +333,11 @@ pub fn manual_install_command(os: &OsType) -> String {
             "winget install -e --id 7zip.7zip (or choco install 7zip; add 7z to PATH after installation)"
                 .to_string()
         }
+        // BSD systems are reported as `Other`, named after `std::env::consts::OS`.
+        // FreeBSD removed the unmaintained p7zip port in favor of 7-zip.
+        OsType::Other(name) if name == "freebsd" => "pkg install -y 7-zip".to_string(),
+        // OpenBSD ships `doas` in the base system; `sudo` is not installed by default.
+        OsType::Other(name) if name == "openbsd" => "doas pkg_add 7zip".to_string(),
         OsType::LinuxUnknown(_) | OsType::Other(_) => {
             "Install p7zip-full / p7zip with your system package manager and make sure the 7z command is available in PATH"
                 .to_string()
@@ -342,21 +347,25 @@ pub fn manual_install_command(os: &OsType) -> String {
 
 pub fn format_manual_install_message(os: &OsType) -> String {
     let cmd = manual_install_command(os);
-    match os {
-        OsType::LinuxUnknown(_) | OsType::Other(_) => {
-            format!(
-                "7z (p7zip-full) was not found. Current OS: {}. {}",
-                os.display_name(),
-                cmd
-            )
-        }
-        _ => {
-            format!(
-                "7z (p7zip-full) was not found. Current OS: {}, please run the following command and retry:\n  {}",
-                os.display_name(),
-                cmd
-            )
-        }
+    // Only these systems have a concrete command; for the rest, `cmd` is a
+    // sentence of general advice and must not be presented as a command.
+    let has_command = match os {
+        OsType::LinuxUnknown(_) => false,
+        OsType::Other(name) => matches!(name.as_str(), "freebsd" | "openbsd"),
+        _ => true,
+    };
+    if has_command {
+        format!(
+            "7z (p7zip-full) was not found. Current OS: {}, please run the following command and retry:\n  {}",
+            os.display_name(),
+            cmd
+        )
+    } else {
+        format!(
+            "7z (p7zip-full) was not found. Current OS: {}. {}",
+            os.display_name(),
+            cmd
+        )
     }
 }
 
@@ -885,6 +894,31 @@ PRETTY_NAME="MyCustomOS 1.0"
             }
             other => panic!("expected ManualInstall for other OS, got {:?}", other),
         }
+    }
+
+    /// BSD users must get their own package command, and it must never be run
+    /// automatically, even as root.
+    #[test]
+    fn test_bsd_install_hints_are_manual() {
+        for (name, command) in [
+            ("freebsd", "pkg install -y 7-zip"),
+            ("openbsd", "doas pkg_add 7zip"),
+        ] {
+            match plan_7z_install(&OsType::Other(name.to_string()), PrivilegeLevel::Root) {
+                InstallAction::ManualInstall { message } => {
+                    assert!(message.contains("run the following command"), "{message}");
+                    assert!(message.contains(command), "{message}");
+                }
+                other => panic!("expected ManualInstall for {name}, got {other:?}"),
+            }
+        }
+    }
+
+    /// A system without a known command must not be told to "run" the advice text.
+    #[test]
+    fn test_unknown_os_has_no_command_prompt() {
+        let message = format_manual_install_message(&OsType::Other("netbsd".to_string()));
+        assert!(!message.contains("run the following command"), "{message}");
     }
 
     #[test]

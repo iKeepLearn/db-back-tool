@@ -125,6 +125,19 @@ automatically as root or with passwordless sudo, set the environment variable
 
   ![list](images/list.png)
 
+## Updating
+
+```bash
+./backupdbtool update --check   # only check for a newer version
+./backupdbtool update           # download from GitHub releases and replace this executable
+```
+
+No configuration file is needed and `config.yaml` is left untouched. Requires `7z` and write
+access to the directory holding the executable. On OpenBSD, run it using the full path.
+
+Supported platforms: Linux x86_64 / aarch64 (always the static musl build), FreeBSD x86_64 and
+OpenBSD x86_64. There are no prebuilt macOS or Windows packages; build from source.
+
 ## Re-encrypting Legacy Backups
 
 Backups created by older versions of this tool used `.7z` files that were not actually encrypted. Preview first, then add `--apply` once you have verified the result:

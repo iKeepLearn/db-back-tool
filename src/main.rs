@@ -28,6 +28,11 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // Updating needs no config file or decryption password
+    if let Commands::Update { check } = command {
+        return backupdbtool::update::update(*check).await;
+    }
+
     let config_path = cli.config.unwrap_or_else(|| {
             error!("Configuration file path is required for this command. Please provide one using the --config option.");
             process::exit(1);
@@ -147,7 +152,7 @@ async fn main() -> Result<()> {
             delete_from_cos(key, all, storage.as_ref(), prefix, local_dir).await
         }
         // Already handled before loading the config
-        Commands::Encrypt { .. } => Ok(()),
+        Commands::Encrypt { .. } | Commands::Update { .. } => Ok(()),
         Commands::Reencrypt { apply } => {
             async {
                 let backup_dir = app_config.get_backup_dir();
