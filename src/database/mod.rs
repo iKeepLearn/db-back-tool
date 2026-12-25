@@ -45,7 +45,7 @@ async fn dump_to_file(mut cmd: Command, path: &Path, what: &str) -> Result<()> {
             .stdout(Stdio::from(file))
             .stderr(Stdio::piped())
             .spawn()?;
-        let output = child.wait_with_output().await?;
+        let output = crate::utils::await_child(child.wait_with_output()).await?;
         if output.status.success() {
             Ok(())
         } else {

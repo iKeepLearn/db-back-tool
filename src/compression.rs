@@ -516,7 +516,7 @@ async fn run_7z(mut cmd: Command, stdin_data: &str) -> Result<bool> {
         // 7z may exit before reading all input (broken pipe); the exit status decides success
         let _ = stdin.write_all(stdin_data.as_bytes()).await;
     } // Drop stdin so 7z reads EOF instead of waiting for more input
-    Ok(child.wait().await?.success())
+    Ok(crate::utils::await_child(child.wait()).await?.success())
 }
 
 /// Verify that the archive is really encrypted and can be opened with the configured password.

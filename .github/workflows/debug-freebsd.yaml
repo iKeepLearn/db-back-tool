@@ -44,14 +44,14 @@ jobs:
               cat test.log
               ps -axwwd -o pid,ppid,pgid,stat,wchan,command
               # The test binary, plus any child it has not exec'ed or reaped
-              for pid in $(pgrep -f 'target/debug/deps/|7z|sleep 30'); do
+              for pid in $(pgrep -f 'target/debug/.*backupdbtool-|7z'); do
                 echo "=== pid $pid ==="
                 procstat -f "$pid"
                 procstat -kk "$pid"
                 # User-space stack of every thread (lldb is in the base system)
                 lldb --batch -p "$pid" -o "thread backtrace all"
               done
-              pkill -f 'target/debug/deps/|7z'
+              pkill -f 'target/debug/.*backupdbtool-|7z'
               kill "$cargo_pid"
               break
             done
