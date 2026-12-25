@@ -10,7 +10,7 @@ on:
 jobs:
   debug:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
@@ -28,7 +28,7 @@ jobs:
             cargo test --locked --no-run
 
             # The hang may be timing dependent, so repeat the full suite
-            for round in 1 2 3 4 5 6 7 8 9 10; do
+            for round in $(seq 1 40); do
               echo "=== round $round ==="
               cargo test --locked > test.log 2>&1 &
               cargo_pid=$!
